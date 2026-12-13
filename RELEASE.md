@@ -1,23 +1,24 @@
-# Coop Relay 0.30.1 Alpha
+# Coop Relay 0.30.2 Alpha
 
-Unofficial Windows x64 modification by banner90, based on Update 30 (11d8a13).
-Use a separate test installation and back up saves before playing.
+Unofficial Windows x64 client update by banner90 for FathersFallout Update 30. The dedicated server and network protocol are unchanged. Keep your [0.30.1 server](https://github.com/banner90/FathersFallout_banner/releases/tag/v0.30.1-alpha).
 
-- Client — NPC control uses the current area and pause state. Handing control back clears the old damage route. Player spawns exclude existing bodies and consume old appearance requests. Quest polling skips resets to zero.
-- Server — a bounded console queue lets the network loop keep running when console output stalls. Older console lines can be dropped under load. File logging remains synchronous and independent.
-- Limitations — clients can disagree while positions are still arriving. Three real game clients, animation failures and the exit crash still need verification. A blocked console can delay shutdown.
+## Changes
 
-## Use
+- NPCs keep their native movement and turning bindings when control changes. The client clears its speed override before returning control to local AI.
+- Combat target selection skips invalid players and avoids repeatedly requesting the same target while preserving native fights with companions.
+- Remote bodies spawn at a marker near the synchronized position. Once bound, the client waits up to 1.5 seconds for the first outfit before showing the body.
 
-The client ZIP contains F4MPClient.dll for an existing Update 30 setup. Close the game and replace the active Data/F4SE/Plugins/F4MPClient.dll in the test installation. Keep the existing INI, F4SE, Address Library and F4SE Menu Framework. Check the F1 menu for Coop Relay 0.30.1. An upstream launcher reinstall may overwrite the plugin.
+## Installation
 
-Extract the server ZIP to a separate folder. Run CoopRelayServer.exe once to create config.json, review the settings and start it again with `--dedicated` from that folder. Use the same client build on all test machines. The package excludes launcher art, game data, credentials and saves.
+Close the game and back up your saves. Use the same client on every PC. Verify the ZIP against SHA256SUMS.txt, then replace only `Data/F4SE/Plugins/F4MPClient.dll` in an existing Update 30 installation. If your launcher copies the DLL from its `mod` folder, update that copy too. Keep your INI and existing dependencies. Check F1 for **Coop Relay 0.30.2 (modified)**.
+
+## Known issues
+
+Three-player testing still showed occasional spawn timeouts and cleanup of unclaimed bodies. NPC control may change repeatedly. A network interruption while downed can end the rescue wait early. After connectivity returns, use **F1 → Coop Relay → Play together → Join** to reconnect to a dedicated server. This build adds no automatic reconnection.
 
 ## Reproduce
 
-See .github/workflows/release.yml in the tagged source. Use a recursive checkout for the client. Windows builds use MSVC, xmake releasedbg for the plugin and CMake RelWithDebInfo for the server. The client PDB and MAP are retained together as the symbols workflow artifact for 30 days.
-
-Run `python -B tests/check_npc_ai.py` for the offline model tests. Set RELAY_BIN to the absolute server directory with the EXE and network DLL. Run `python -B tests/check_local_session.py --modified` and repeat with `--stall --overflow`. These tests start a temporary local server on a random port with a random password. Only simulated clients are used.
+The tagged Windows workflow runs 77 offline checks with `python -B tests/check_npc_ai.py` and builds the client using MSVC and xmake 3.1.3 in releasedbg mode with recursive submodules. Debug symbols are kept separately in Actions for 30 days.
 
 ## Credits
 

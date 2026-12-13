@@ -1,4 +1,4 @@
-# Coop Relay 0.30.1
+# Coop Relay 0.30.2
 
 Unofficial modified build by banner90 for Windows x64. See [the release guide](RELEASE.md) for the fork binaries and tests. The guide below describes the upstream project.
 

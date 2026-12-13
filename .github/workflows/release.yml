@@ -36,7 +36,7 @@ jobs:
             api="repos/$GITHUB_REPOSITORY/actions/runs/$run"
             test "$(gh api "$api" --jq .head_sha)" = "$(git rev-parse HEAD^)"
             test "$(gh api "$api" --jq .event)" = push
-            test "$(gh api "$api/jobs" --jq '[.jobs[] | select(.conclusion=="success" and (.name=="client" or .name=="server")) | .name] | sort | join(",")')" = client,server
+            test "$(gh api "$api/jobs" --jq '[.jobs[] | select(.conclusion=="success" and  .name=="client" ) | .name] | sort | join(",")')" = client
             echo "reuse=$run" >> "$GITHUB_OUTPUT"
           fi
 
@@ -83,7 +83,7 @@ jobs:
 
   server:
     needs: plan
-    if: needs.plan.outputs.reuse == ''
+    if: needs.plan.outputs.reuse == '' && github.ref != 'refs/heads/release/coop-relay-0.30.2'
     runs-on: windows-2022
     timeout-minutes: 65
     steps:
@@ -122,8 +122,8 @@ jobs:
     if: >-
       always() && !cancelled() && needs.plan.result == 'success' &&
       github.repository == 'banner90/FathersFallout_banner' &&
-      github.ref == 'refs/heads/release/coop-relay-0.30.1' &&
-      (needs.plan.outputs.reuse != '' || (needs.client.result == 'success' && needs.server.result == 'success'))
+      github.ref == 'refs/heads/release/coop-relay-0.30.2' &&
+      (needs.plan.outputs.reuse != '' || needs.client.result == 'success')
     runs-on: windows-2022
     permissions:
       contents: write
@@ -134,26 +134,22 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          path: artifacts
+          name: client
+          path: artifacts/client
           github-token: ${{ github.token }}
           run-id: ${{ needs.plan.outputs.reuse || github.run_id }}
       - name: Package and verify
         run: |
-          Rename-Item -LiteralPath artifacts/server/licenses -NewName dependency-licenses
-          foreach ($file in 'client/F4MPClient.dll','server/CoopRelayServer.exe','server/GameNetworkingSockets.dll') {
-            if (!(Test-Path -LiteralPath "artifacts/$file" -PathType Leaf)) { throw "Missing $file" }
-          }
-          foreach ($part in 'client','server') {
-            Copy-Item LICENSE,NOTICE,LICENSES,RELEASE.md "artifacts/$part" -Recurse
-            Compress-Archive -Path "artifacts/$part/*" -DestinationPath "CoopRelay-0.30.1-$part-win64.zip"
-          }
-          Get-FileHash *.zip -Algorithm SHA256 | ForEach-Object {
-            "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)"
-          } | Set-Content SHA256SUMS.txt -Encoding ascii
-          if ((Get-Content SHA256SUMS.txt).Count -ne 2) { throw 'Missing archive' }
+          $dll = 'artifacts/client/F4MPClient.dll'
+          if (!(Test-Path -LiteralPath $dll -PathType Leaf)) { throw "Missing client DLL" }
+          if (![Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Resolve-Path $dll).Path)).Contains('Coop Relay 0.30.2 (modified)')) { throw "Wrong client version" }
+          Copy-Item LICENSE,NOTICE,LICENSES,RELEASE.md artifacts/client -Recurse
+          $zip = 'CoopRelay-0.30.2-client-win64.zip'
+          Compress-Archive -Path 'artifacts/client/*' -DestinationPath $zip
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zip" | Set-Content SHA256SUMS.txt -Encoding ascii
       - name: Create the tested prerelease once
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $assets = (Get-ChildItem *.zip).FullName
-          gh release create v0.30.1-alpha @assets SHA256SUMS.txt --target $env:GITHUB_SHA --prerelease --title "Coop Relay 0.30.1 Alpha" --notes-file RELEASE.md
+          gh release create v0.30.2-alpha CoopRelay-0.30.2-client-win64.zip SHA256SUMS.txt --target $env:GITHUB_SHA --prerelease --title "Coop Relay 0.30.2 Alpha" --notes-file RELEASE.md

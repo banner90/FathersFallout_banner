@@ -569,7 +569,7 @@ namespace F4MP::Coop
         // test saw only the host's name tag after spawning it right at the end of a fast-travel
         // load. Log each body's render state now and then, undo a stuck fade-in or cull, and
         // replace a body whose 3D never shows up.
-        struct BodyVis { Clock::time_point firstSeen{}, no3DSince{}, lastLog{}, lastFadeLog{}, shownAt{}; bool no3D = false; };
+        struct BodyVis { bool waitingForOutfit = false; Clock::time_point firstSeen{}, no3DSince{}, lastLog{}, lastFadeLog{}, shownAt{}; bool no3D = false; };
         std::unordered_map<uint32_t, BodyVis> g_bodyVis;
 
         void WatchBodyVisibility(uint32_t pid, RE::Actor* body)
@@ -598,6 +598,7 @@ namespace F4MP::Coop
             }
             v.no3D = false;
             if (v.shownAt == Clock::time_point{}) v.shownAt = now;
+            if (v.waitingForOutfit) return;
             if (root->GetAppCulled()) {
                 root->SetAppCulled(false);
                 REX::WARN("[Body] player {}: body 3D was culled, shown again", pid);
@@ -2979,6 +2980,7 @@ namespace F4MP::Coop
         g_wantEquip.clear();
         g_wantMods.clear();
         g_appliedEquip.clear();
+        g_bodyVis.clear();
         g_appliedMods.clear();
         g_wantChangedAt.clear();
         g_equipAppliedAt.clear();
@@ -3031,6 +3033,37 @@ namespace F4MP::Coop
     {
         auto* hp = HealthAV();
         return actor && hp ? actor->GetActorValue(*hp) : 0.0f;
+    }
+
+    static bool WaitForFirstOutfit(bool enabled, bool received, bool applied, Clock::duration age)
+    {
+        return enabled && !(received && applied) && age < std::chrono::milliseconds(1500);
+    }
+
+    // Runs in the body tick too, even when a mod mismatch skips the equipment tick.
+    void UpdateBodyReveal(uint32_t pid, RE::Actor* body, bool newlyBound)
+    {
+        if (!body) return;
+        const auto id = body->GetFormID();
+        auto& v = g_bodyVis[id];
+        if (newlyBound) {
+            v = {};
+            v.firstSeen = Clock::now();
+            v.waitingForOutfit = true;
+            g_appliedEquip.erase(id);
+            g_appliedMods.erase(id);
+        }
+        if (!v.waitingForOutfit) return;
+        auto* root = body->Get3D();
+        if (!root) return;
+        const auto age = Clock::now() - v.firstSeen;
+        const bool received = g_wantEquip.contains(pid);
+        const bool applied = received && EquipmentSettled(pid, id);
+        v.waitingForOutfit = WaitForFirstOutfit(g_settings.equipment, received, applied, age);
+        root->SetAppCulled(v.waitingForOutfit);
+        if (!v.waitingForOutfit)
+            REX::INFO("[Body] player {} actor {:#x} revealed after {} ms, equipment received {} applied {}",
+                pid, id, std::chrono::duration_cast<std::chrono::milliseconds>(age).count(), received, applied);
     }
 
     bool EquipmentSettled(uint32_t playerId, uint32_t bodyId)

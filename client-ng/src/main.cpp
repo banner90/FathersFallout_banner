@@ -482,7 +482,7 @@ namespace F4MP
     static std::atomic<bool> g_creatingCharacter{ false };   // "Create a new character" waits for LooksMenu to close
     static std::string g_newCharacterName;   // [Debug] BodyTrace=1: log remote body movement 4x/s
 
-    static RE::Actor* FindNearbyActor(uint32_t baseFormId, const std::unordered_set<uint32_t>& exclude);
+    static RE::Actor* FindNearbyActor(uint32_t baseFormId, const std::unordered_set<uint32_t>& exclude, const RE::NiPoint3* center = nullptr);
     static bool GoToHost(bool a_quiet);
 
     // Calls an Actor script function on a_actor. Its script object found by type (Preston's is a subclass of
@@ -545,7 +545,7 @@ namespace F4MP
         }
         auto* pl = RE::PlayerCharacter::GetSingleton();
         auto* tes = RE::TES::GetSingleton();
-        if (!pl || !tes || g_npcMarker.size() >= 48) return nullptr;
+        if (!pl || !tes || g_npcMarker.size() >= (a_npc ? 48u : 49u)) return nullptr;
         const auto now = std::chrono::steady_clock::now();
         auto scan = [&](bool a_take) {
             RE::TESObjectREFR* found = nullptr;
@@ -1468,12 +1468,12 @@ namespace F4MP
     // old body it had just removed, and the 3 new ones stood around until the leftover sweep).
     static std::unordered_set<uint32_t> g_despawned;
 
-    static RE::Actor* FindNearbyActor(uint32_t baseFormId, const std::unordered_set<uint32_t>& exclude)
+    static RE::Actor* FindNearbyActor(uint32_t baseFormId, const std::unordered_set<uint32_t>& exclude, const RE::NiPoint3* center)
     {
         auto* pl = RE::PlayerCharacter::GetSingleton();
         auto* tes = RE::TES::GetSingleton();
         if (!pl || !tes || !pl->GetParentCell()) return nullptr;
-        const RE::NiPoint3 pos = pl->GetPosition();
+        const RE::NiPoint3 pos = center ? *center : pl->GetPosition();
 
         // FormIDs can be reused. Use the ID only as a tie-break after exclusions.
         // Every loaded cell, not only the player's: outside, placeatme near a cell edge puts the actor in the
@@ -1595,13 +1595,39 @@ namespace F4MP
         g_spawnFor = 0;
     }
 
+    static RE::NiPoint3 g_spawnOrigin{};
+    static uint32_t g_spawnSpace = 0;
+
+    // Key zero is reserved for body placement. Never fall back to the local player
+    // while the persistent marker is pending or the console is still moving it.
+    static bool PositionBodyMarker(RE::TESObjectREFR* marker, const RE::NiPoint3& target)
+    {
+        if (!marker || marker->IsDisabled() || marker->IsDeleted()) return false;
+        char cmd[96];
+        const auto space = Authority::LocalSpace();
+        if (space && Authority::SpaceOf(marker) != space) {
+            // setpos alone cannot move a persistent marker between worlds.
+            std::snprintf(cmd, sizeof(cmd), "%X.moveto player", marker->GetFormID());
+            RE::Console::ExecuteCommand(cmd);
+            return false;
+        }
+        auto move = [&](char axis, float value) {
+            std::snprintf(cmd, sizeof(cmd), "%X.setpos %c %.2f", marker->GetFormID(), axis, value);
+            RE::Console::ExecuteCommand(cmd);
+        };
+        move('x', target.x);
+        move('y', target.y);
+        move('z', target.z);
+        return marker->GetPosition().GetDistance(target) <= 8.0f;
+    }
+
     static void RememberExistingBodies(uint32_t baseId)
     {
         g_beforeSpawn.clear();
         auto* pl = RE::PlayerCharacter::GetSingleton();
         auto* tes = RE::TES::GetSingleton();
         if (!pl || !tes || !pl->GetParentCell()) return;
-        tes->ForEachReferenceInRange(pl->GetPosition(), 800.0f, [&](RE::TESObjectREFR* ref) {
+        tes->ForEachReferenceInRange(g_spawnOrigin, 800.0f, [&](RE::TESObjectREFR* ref) {
             auto* base = ref ? ref->GetObjectReference() : nullptr;
             if (base && base->GetFormID() == baseId && !ref->IsDeleted() && ref->As<RE::Actor>())
                 g_beforeSpawn.insert(ref->GetFormID());
@@ -1665,7 +1691,7 @@ namespace F4MP
         }
     }
 
-    struct LateSpawn { uint32_t base; std::chrono::steady_clock::time_point at; int left; };
+    struct LateSpawn { uint32_t base; std::chrono::steady_clock::time_point at; int left; uint32_t space; RE::NiPoint3 origin; std::unordered_set<uint32_t> before; };
     static std::vector<LateSpawn> g_lateSpawns;   // spawns given up on (see "late body" in the body tick)
     static std::chrono::steady_clock::time_point g_travelHoldUntil;   // no body spawns before (fast travel)
     static std::chrono::steady_clock::time_point g_travelGoneAt;      // when we let a fast travel go
@@ -1867,9 +1893,10 @@ namespace F4MP
     {
         // Every game, for the NPCs it runs (sync/Authority): in an area a guest's game runs, its enemies
         // ignored the host until shot.
-        if (g_bodies.empty()) return;
+        struct Switch { uint32_t from, to; std::chrono::steady_clock::time_point at; };
+        static std::unordered_map<uint32_t, Switch> s_switched;
+        if (g_bodies.empty()) { s_switched.clear(); return; }
         static auto s_next = std::chrono::steady_clock::now();
-        static std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> s_switched;
         const auto now = std::chrono::steady_clock::now();
         if (now < s_next) return;
         s_next = now + std::chrono::seconds(1);
@@ -1886,7 +1913,7 @@ namespace F4MP
                 isPlayer.insert(a);
             }
         }
-        if (players.size() < 2) return;
+        if (players.size() < 2) { s_switched.clear(); return; }
         auto dist2 = [](RE::Actor* a, RE::Actor* b) {
             const auto p = a->GetPosition(), q = b->GetPosition();
             return (p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y) + (p.z - q.z) * (p.z - q.z);
@@ -1909,30 +1936,43 @@ namespace F4MP
             }
         }
         int switches = 0;
+        std::unordered_set<uint32_t> active;
         for (auto& h : lists->highActorHandles) {
             auto npc = h.get();
             if (!npc || isPlayer.count(npc.get()) || npc->IsDead(false) || !npc->IsInCombat()) continue;
-            if (!Authority::IOwn(npc.get()) || g_drivenOwner.contains(npc->GetFormID())) continue;   // a mirror: its owner decides
-            auto tgt = npc->currentCombatTarget.get();
-            if (!tgt || !isPlayer.count(tgt.get())) continue;
             const uint32_t nid = npc->GetFormID();
-            if (auto it = s_switched.find(nid); it != s_switched.end() && now - it->second < std::chrono::seconds(4)) continue;
-            RE::Actor* best = tgt.get();
-            float bestD = dist2(npc.get(), best);
-            for (auto* p : players) {
-                const float d = dist2(npc.get(), p);
-                // Only onto a player it is hostile to: a settler squabbling with a body (a stray replayed shot) was
-                // handed to the host, who then stayed "in combat" with a friendly and couldn't sit.
-                if (d < bestD * 0.36f && npc->GetHostileToActor(p)) { best = p; bestD = d; }   // at least 40% closer
+            if (!Authority::IOwn(npc.get()) || g_drivenOwner.contains(nid)) continue;
+            auto tgt = npc->currentCombatTarget.get();
+            // Leave native fights with companions and other NPCs alone.
+            if (!tgt || !isPlayer.count(tgt.get())) continue;
+            auto it = s_switched.find(nid);
+            if (it != s_switched.end()) {
+                active.insert(nid);
+                if (it->second.from && it->second.from != tgt->GetFormID()) {
+                    REX::INFO("[Coop] {:#x} requested {:#x} observed {:#x}", nid, it->second.to, tgt->GetFormID());
+                    it->second.from = 0;
+                }
+                if (now - it->second.at < std::chrono::seconds(4)) continue;
             }
-            if (best == tgt.get()) continue;
+            RE::Actor* best = nullptr;
+            float bestD = tgt->IsDead(false) ? 4000.0f * 4000.0f : dist2(npc.get(), tgt.get()) * 0.36f;
+            for (auto* p : players) {
+                if (p == tgt.get() || p->IsDeleted() || p->IsDead(false) || p->IsDisabled() || !p->Get3D()) continue;
+                const float d = dist2(npc.get(), p);
+                if (d < bestD && npc->GetHostileToActor(p)) { best = p; bestD = d; }
+            }
+            if (!best) { active.erase(nid); continue; }
+            if (switches >= 4) continue;
+            if (it != s_switched.end() && it->second.from == tgt->GetFormID() && it->second.to == best->GetFormID()) continue;
             char cmd[64];
             snprintf(cmd, sizeof(cmd), "%X.startcombat %X", nid, best->GetFormID());
             RE::Console::ExecuteCommand(cmd);
-            s_switched[nid] = now;
+            active.insert(nid);
+            s_switched[nid] = { tgt->GetFormID(), best->GetFormID(), now };
             REX::INFO("[Coop] {:#x} turns from {:#x} to closer player {:#x}", nid, tgt->GetFormID(), best->GetFormID());
-            if (++switches >= 4) break;
+            ++switches;
         }
+        std::erase_if(s_switched, [&](const auto& item) { return !active.contains(item.first); });
     }
 
     static std::chrono::steady_clock::time_point g_lastLoading{};   // last loading screen (or stall)
@@ -2170,6 +2210,7 @@ namespace F4MP
             auto* form = RE::TESForm::GetFormByID(fid);
             auto* actor = form ? form->As<RE::Actor>() : nullptr;
             if (!actor) continue;
+            Coop::UpdateBodyReveal(pid, actor, false);
             liveBodies.push_back(actor);
             GraphOverride::Install(actor);
             AimHook::InstallSpine(actor);
@@ -2718,9 +2759,10 @@ namespace F4MP
             const auto t = std::chrono::steady_clock::now();
             std::erase_if(g_lateSpawns, [&](auto& l) { return t - l.at > std::chrono::seconds(30); });
             for (auto& l : g_lateSpawns) {
-                if (l.left <= 0) continue;
+                if (l.left <= 0 || l.space != Authority::LocalSpace()) continue;
                 auto claimed = ClaimedFormIds();
-                if (auto* late = FindNearbyActor(l.base, claimed); late && (!g_spawnPending || l.base != g_spawnBase)) {
+                claimed.insert(l.before.begin(), l.before.end());
+                if (auto* late = FindNearbyActor(l.base, claimed, &l.origin); late && (!g_spawnPending || l.base != g_spawnBase)) {
                     DespawnBody(late->GetFormID());
                     --l.left;
                     REX::INFO("[FathersFallout] late body {:#x} from a spawn given up on: removed", late->GetFormID());
@@ -2730,28 +2772,29 @@ namespace F4MP
 
         // 2. Finish a pending spawn (placeatme is asynchronous).
         if (g_spawnPending) {
-            const float waited = std::chrono::duration<float>(std::chrono::steady_clock::now() - g_spawnAt).count();
-            if (waited > 0.4f) {
+            {
+                const float waited = std::chrono::duration<float>(std::chrono::steady_clock::now() - g_spawnAt).count();
                 auto exclude = ClaimedFormIds();
                 exclude.insert(g_beforeSpawn.begin(), g_beforeSpawn.end());
-                RE::Actor* actor = FindNearbyActor(g_spawnBase, exclude);
-                // Not there yet: right after a load placeatme took longer
-                // than 0.4 s. Giving up at once let SweepOrphanBodies delete the late body as a "leftover",
-                // and the next spawn the same way: the friend's body flickered out after travelling.
+                RE::Actor* actor = g_spawnSpace == Authority::LocalSpace() ? FindNearbyActor(g_spawnBase, exclude, &g_spawnOrigin) : nullptr;
+                // Poll from the first tick, but allow a slow load three seconds to finish.
                 if (!actor && waited < 3.0f) return;
                 if (!actor) {
                     REX::WARN("[FathersFallout] body for player {} didn't appear within 3 s; trying again", g_spawnFor);
-                    g_lateSpawns.push_back({ g_spawnBase, std::chrono::steady_clock::now(), 1 });
+                    g_lateSpawns.push_back({ g_spawnBase, std::chrono::steady_clock::now(), 1, g_spawnSpace, g_spawnOrigin, g_beforeSpawn });
                 }
                 if (actor && RE::TESForm::GetFormByID(actor->GetFormID()) != actor) {
                     // The respawn check looks bodies up by FormID; if that can't find this actor
                     // it would be "lost" every tick. Refuse it loudly instead.
                     REX::WARN("[FathersFallout] spawned actor {:#x} not resolvable by FormID; not using it", actor->GetFormID());
-                } else if (actor && !remotes.contains(g_spawnFor)) {
+                } else if (actor && (!remotes.contains(g_spawnFor) || !IsNearLocalPlayer(remotes.at(g_spawnFor), Range::BodyDespawn()))) {
                     // The player left while placeatme was pending. This reference
                     // passed both the pre-spawn and currently claimed exclusions.
                     DespawnBody(actor->GetFormID());
                 } else if (actor) {
+                    Coop::UpdateBodyReveal(g_spawnFor, actor, true);
+                    const auto& latest = remotes.at(g_spawnFor);
+                    actor->SetPosition({ latest.x, latest.y, latest.z }, true);
                     g_bodies[g_spawnFor] = actor->GetFormID();
                     g_bodyBase[g_spawnFor] = g_spawnBase;
                     GraphOverride::AddBody(actor->GetFormID());   // no Talk prompt from the first frame
@@ -2813,6 +2856,11 @@ namespace F4MP
                 static std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> s_firstWanted;
                 const auto wanted = s_firstWanted.try_emplace(pid, std::chrono::steady_clock::now()).first->second;
                 if (!Appearance::GetBodyBase(pid) && std::chrono::steady_clock::now() - wanted < std::chrono::seconds(6)) continue;
+                auto* marker = MarkerFor(0);
+                const RE::NiPoint3 target{ pos.x, pos.y, pos.z };
+                if (!PositionBodyMarker(marker, target)) return;
+                g_spawnSpace = Authority::LocalSpace();
+                g_spawnOrigin = marker->GetPosition();
                 s_firstWanted.erase(pid);
                 ++g_spawnCount;
                 g_recentSpawns.push_back(std::chrono::steady_clock::now());
@@ -2829,12 +2877,12 @@ namespace F4MP
                 Appearance::TakeRespawnRequest(pid);
                 RememberExistingBodies(g_spawnBase);
                 char cmd[64];
-                snprintf(cmd, sizeof(cmd), "player.placeatme %X 1", g_spawnBase);
+                snprintf(cmd, sizeof(cmd), "%X.placeatme %X 1", marker->GetFormID(), g_spawnBase);
                 RE::Console::ExecuteCommand(cmd);
                 g_spawnPending = true;
                 g_spawnFor = pid;
                 g_spawnAt = std::chrono::steady_clock::now();
-                REX::INFO("[FathersFallout] spawning body for player {}", pid);
+                REX::INFO("[FathersFallout] spawning body for player {} at marker {:#x} ({:.0f}, {:.0f}, {:.0f})", pid, marker->GetFormID(), g_spawnOrigin.x, g_spawnOrigin.y, g_spawnOrigin.z);
                 break;
             }
         }
@@ -2853,7 +2901,7 @@ namespace F4MP
         int idleKicks = 0;   // StepWatch walk kicks in a row that brought no footstep
         int moveRefused = 0;  // ticks moveStart was refused in a row
         int gaitTries = 0;    // ticks the gait event was refused in a row (~1 s: taken as set)
-        bool channelsOff = false; bool bodyLike = false;   // Speed/Direction unbound (SetPosition mode): its own walk can't run
+
         bool aiOn = false; RE::NiPoint3 aiOffset{}; float aiAngle = 0.0f; std::chrono::steady_clock::time_point aiAt{}, aiMarkerAt{};
         bool haveSample = false; RE::NiPoint3 sample{}, vel{}; std::chrono::steady_clock::time_point sampleAt{};
     };
@@ -2995,7 +3043,10 @@ namespace F4MP
     {
         // Invalidate hit routing before any command can resume local AI.
         Coop::ReleaseNpcMirror(localFid);
-        // Give the NPC its own AI back (we had it on a do-nothing package).
+        GraphOverride::SetMirror(localFid, false);
+        GraphOverride::ClearMirrorSpeed(localFid);
+        g_npcAnim.erase(localFid);
+        FreeMarker(localFid);
         char cmd[48];
         snprintf(cmd, sizeof(cmd), "%X.evp", localFid);
         RE::Console::ExecuteCommand(cmd);
@@ -3004,12 +3055,7 @@ namespace F4MP
             armed = std::chrono::steady_clock::now() - it->second < std::chrono::seconds(5);
             g_drivenArmedAt.erase(it);
         }
-        GraphOverride::SetMirror(localFid, false);
-        g_npcAnim.erase(localFid);
-        // Back on its own AI with Speed unbound: Speed from how it really moves (else it slid wherever it walked).
         if (auto* f = RE::TESForm::GetFormByID(localFid); auto* a = f ? f->As<RE::Actor>() : nullptr) {
-            GraphOverride::ReleaseMirrorSpeed(a);
-            FreeMarker(localFid);
             if (armed) ResumeFight(a);
         }
         if (auto it = g_npcDamageMult.find(localFid); it != g_npcDamageMult.end()) {
@@ -3289,11 +3335,7 @@ namespace F4MP
             const float dist = std::sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
             RE::TESObjectREFR* marker = g_npcAiMove && myChar ? MarkerFor(local) : nullptr;
             if (marker) {
-                if (anim.channelsOff) {   // switched over live: its graph needs its own Speed back
-                    anim.channelsOff = false;
-                    GraphOverride::ClearMirrorSpeed(actor);
-                    actor->Reset3D(false, 0, true, 0);
-                }
+                GraphOverride::ClearMirrorSpeed(local);
                 if (dist > 600.0f) actor->SetPosition(goal, true);   // too far behind (blocked, a jump): on the spot
                 const bool ownerMoves = s.speed > 10.0f;
                 const bool run = (s.flags & Network::kNpcRunning) || s.speed > 150.0f;
@@ -3363,19 +3405,8 @@ namespace F4MP
                 actor->SetHeading(anim.heading);
             }
 
-            // Animation: same bIsSynced trick as player bodies, so the graph honors Speed.
+            // NPCs can become locally authoritative again. Never sever their native graph bindings.
             anim.smoothSpeed = anim.smoothSpeed * 0.8f + s.speed * 0.2f;
-            actor->SetGraphVariableBool("bIsSynced", true);
-            actor->SetGraphVariableFloat("Speed", anim.smoothSpeed);
-            // Its own AI's wish to turn (we set the heading) kept it stepping round on the spot; walking is forward.
-            if (g_mirrorOff & 0x10) {   // test: exactly as bodies (Speed/Direction only; turning left to the engine)
-                if (!anim.bodyLike) { anim.bodyLike = true; actor->Reset3D(false, 0, true, 0); }
-                GraphOverride::DetachMovementChannels(actor);
-            } else {
-                GraphOverride::DetachMirrorChannels(actor);
-                actor->SetGraphVariableFloat("TurnDelta", 0.0f);
-            }
-            anim.channelsOff = true;
             GraphOverride::SetMirrorSpeed(actor, anim.smoothSpeed * g_npcSpeedMult);
             mirroredNow.push_back(actor);
             const bool wantMoving = anim.moving ? (anim.smoothSpeed > 8.0f) : (anim.smoothSpeed > 30.0f);

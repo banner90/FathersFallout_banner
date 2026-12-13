@@ -51,10 +51,8 @@ namespace F4MP::GraphOverride
         {
             std::atomic<const Holder*> holder{ nullptr };
             std::atomic<float> speed{ 0.0f };
-            std::atomic<bool> measured{ false };   // released: Speed from how fast it really moves (its own AI walks it)
             std::uint32_t formId = 0;
-            RE::NiPoint3 lastPos{};
-            long long lastMs = 0;
+
         };
         std::array<NpcSlot, 64> g_npcSlots;
         std::atomic<unsigned long long> g_weaponBlocked{ 0 };
@@ -166,22 +164,6 @@ namespace F4MP::GraphOverride
                 static const RE::BSFixedString kSpeedSmoothed{ "SpeedSmoothed" };
                 static const RE::BSFixedString kDirection{ "Direction" };
                 auto* holder = const_cast<Holder*>(a_self);
-                if (s.measured.load(std::memory_order_relaxed)) {
-                    const auto pos = static_cast<const RE::Actor*>(a_self)->data.location;
-                    const long long now = NowMs();
-                    const float dt = (now - s.lastMs) / 1000.0f;
-                    if (s.lastMs && dt > 0.005f && dt < 0.5f) {
-                        const float dx = pos.x - s.lastPos.x, dy = pos.y - s.lastPos.y;
-                        const float v = std::sqrt(dx * dx + dy * dy) / dt;
-                        s.speed.store(s.speed.load(std::memory_order_relaxed) * 0.8f + (v < 1200.0f ? v : 0.0f) * 0.2f, std::memory_order_relaxed);
-                    }
-                    s.lastPos = pos;
-                    s.lastMs = now;
-                    holder->SetGraphVariableFloat(kSpeed, s.speed.load(std::memory_order_relaxed));
-                    holder->SetGraphVariableFloat(kSpeedSmoothed, s.speed.load(std::memory_order_relaxed));
-                    holder->SetGraphVariableFloat(kDirection, 0.0f);
-                    return;
-                }
                 const float speed = s.speed.load(std::memory_order_relaxed);
                 holder->SetGraphVariableFloat(kSpeed, speed);
                 holder->SetGraphVariableFloat(kSpeedSmoothed, speed);
@@ -492,7 +474,7 @@ namespace F4MP::GraphOverride
         }
 
         std::vector<void*> g_detached;       // graph managers whose movement channels are unbound
-        std::vector<void*> g_turnDetached;   // mirrored NPCs' graph managers whose turn channels are unbound
+
 
         // Unbinds the named channels of an actor's graph. Per graph manager, not per actor: a 3D reset
         // (weapon swap, cell change) builds a new manager with its channels bound again.
@@ -544,24 +526,15 @@ namespace F4MP::GraphOverride
             if (!cur && !free) free = &s;
         }
         if (!free) return;
-        free->measured.store(false, std::memory_order_relaxed);
         free->formId = a_npc->GetFormID();
         free->speed.store(a_speed, std::memory_order_relaxed);
         free->holder.store(h, std::memory_order_release);
     }
 
-    void ReleaseMirrorSpeed(RE::Actor* a_npc)
+    void ClearMirrorSpeed(std::uint32_t id)
     {
-        const Holder* h = HolderOf(a_npc);
-        for (auto& s : g_npcSlots)
-            if (h && s.holder.load(std::memory_order_relaxed) == h) { s.lastMs = 0; s.measured.store(true, std::memory_order_relaxed); }
-    }
-
-    void ClearMirrorSpeed(RE::Actor* a_npc)
-    {
-        const Holder* h = HolderOf(a_npc);
-        for (auto& s : g_npcSlots)
-            if (h && s.holder.load(std::memory_order_relaxed) == h) s.holder.store(nullptr, std::memory_order_release);
+        for (auto& slot : g_npcSlots)
+            if (slot.formId == id) slot.holder.store(nullptr, std::memory_order_release);
     }
 
     void KeepMirrorSpeeds(const std::vector<RE::Actor*>& a_live)
@@ -571,23 +544,10 @@ namespace F4MP::GraphOverride
             if (!cur) continue;
             bool live = false;
             for (auto* a : a_live) live = live || HolderOf(a) == cur;
-            // Released ones stay while that same actor still exists (a freed actor's memory may hold another).
-            if (!live && s.measured.load(std::memory_order_relaxed)) {
-                auto* f = RE::TESForm::GetFormByID(s.formId);
-                auto* a = f ? f->As<RE::Actor>() : nullptr;
-                live = a && HolderOf(a) == cur && !a->IsDeleted() && a->Get3D();
-            }
             if (!live) s.holder.store(nullptr, std::memory_order_release);
         }
     }
 
-    void DetachMirrorChannels(RE::Actor* a_npc)
-    {
-        // Speed too: left bound, the engine's 0 won on Dogmeat's graph and he glided in his standing pose.
-        // An unbound channel can't be bound again: back on its own AI the NPC keeps a measured Speed (ReleaseMirrorSpeed).
-        Detach(a_npc, g_turnDetached, { "TurnDelta", "TurnDeltaSmoothed", "Speed", "SpeedSmoothed", "Direction", "DirectionDegrees" },
-            "mirrored NPC");
-    }
 
     void Set(RE::Actor* a_body, float a_speed, float a_direction)
     {

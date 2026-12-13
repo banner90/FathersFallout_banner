@@ -16,6 +16,10 @@ def block(s, marker):
         i+=1
         depth += (s[i]=='{')-(s[i]=='}')
     return s[start:i+1]
+graph = (src/'sync/GraphOverride.cpp').read_text(encoding='utf-8')
+assert 'DetachMirrorChannels' not in main+graph and 's.measured' not in graph
+assert '"player.placeatme %X 1", g_spawnBase' not in main
+assert '"%X.placeatme %X 1", marker->GetFormID(), g_spawnBase' in main
 cpp = r'''
 #include <atomic>
 #include <vector>
@@ -85,7 +89,15 @@ struct Console {static void ExecuteCommand(const char* cmd){command=cmd;}};
 }
 namespace REX {template<class... T> void INFO(T...){}}
 namespace REX {template<class... T> void WARN(T...){}}
-namespace GraphOverride {void SetMirror(unsigned,bool){} void ReleaseMirrorSpeed(RE::Actor*){}}
+auto aggroNow=steady_clock::now();
+namespace GraphOverride {
+void SetMirror(unsigned,bool){}
+using Holder=RE::Actor;
+Holder* HolderOf(RE::Actor* a){return a;}
+''' + block(graph,'struct NpcSlot') + r''';
+NpcSlot g_npcSlots[3];
+''' + block(graph,'void SetMirrorSpeed(') + block(graph,'void ClearMirrorSpeed(') + r'''
+}
 void FreeMarker(unsigned){}
 bool g_bodyTrace=false;
 std::unordered_map<unsigned,unsigned> g_bodies{{5,5},{7,7}},g_drivenOwner,g_npcAnim;
@@ -94,6 +106,8 @@ std::unordered_map<unsigned,steady_clock::time_point> g_drivenArmedAt;
 namespace Authority {
 unsigned me=8;
 unsigned HostId(){return 8;} unsigned MyId(){return me;}
+unsigned localSpace=1;
+unsigned LocalSpace(){return localSpace;}
 unsigned SpaceOf(const RE::Actor*){return 1;}
 ''' + auth[auth.index('struct PlayerArea'):auth.index('uint32_t SpaceOf')].rsplit('}',1)[0] + '\n'.join(block(auth,m) for m in ['uint32_t OwnerOf(', 'bool IOwnArea(']) + r'''
 bool IOwn(RE::Actor* a){return IOwnArea(a);}
@@ -102,12 +116,15 @@ namespace Damage { void ReleaseNpcMirror(unsigned); }
 namespace Coop=Damage;
 namespace Network {struct NpcStateMsg { unsigned flags=0; }; constexpr unsigned kNpcCompanion=1;}
 ''' + block(main,'static bool PreferOtherNpcState(')+r'''
-''' + '\n'.join(block(main,'static void '+fn+'(') for fn in ['ResumeFight','ReleaseDriven','ShareAggro']) + r'''
+''' + '\n'.join(block(main,'static void '+fn+'(').replace('std::chrono::steady_clock::now()', 'aggroNow') if fn=='ShareAggro' else block(main,'static void '+fn+'(') for fn in ['ResumeFight','ReleaseDriven','ShareAggro']) + r'''
 #include <algorithm>
 using Clock=steady_clock;
+''' + block(coop,'static bool WaitForFirstOutfit(')+r'''
 namespace AimHook{void Forget(RE::Actor*){}}
 namespace Bodies {
 std::unordered_set<unsigned> g_beforeSpawn;
+RE::NiPoint3 g_spawnOrigin;
+''' + block(main,'static bool PositionBodyMarker(')+r'''
 ''' + block(main,'static void RememberExistingBodies(')+r'''
 std::unordered_set<unsigned> g_dummies,g_despawned;
 bool g_spawnPending=false;
@@ -115,7 +132,7 @@ unsigned g_spawnFor=0;
 ''' + block(main,'static void EndBodySpawn(')+r'''
 Clock::time_point g_spawnAt;
 constexpr unsigned kDummyBase=1,kBodyBaseMale=2,kBodyBaseFemale=3;
-'''+'\n'.join(block(main[main.rindex(m):],m) for m in ['static RE::Actor* FindNearbyActor(', 'static std::unordered_set<uint32_t> ClaimedFormIds()', 'static void DespawnBody(', 'static void SweepOrphanBodies()'])+r'''
+'''+'\n'.join(block(main[main.rindex(m):],m).replace('NiPoint3* center)', 'NiPoint3* center=nullptr)') for m in ['static RE::Actor* FindNearbyActor(', 'static std::unordered_set<uint32_t> ClaimedFormIds()', 'static void DespawnBody(', 'static void SweepOrphanBodies()'])+r'''
 }
 namespace Damage {
 #pragma pack(push,1)
@@ -306,20 +323,46 @@ int main(){
     Damage::g_loadedAtMs=now-3100;Damage::OnPlayerDamage(hit);
     check("3.1 seconds after load: damage applied",pl.hp<100);
     pl.hp=100;
+    check("no snapshot waits",WaitForFirstOutfit(true,false,true,milliseconds(100)));
+    check("snapshot pending waits",WaitForFirstOutfit(true,true,false,milliseconds(1499)));
+    check("confirmed empty outfit ready",!WaitForFirstOutfit(true,true,true,milliseconds(10)));
+    check("no snapshot timeout",!WaitForFirstOutfit(true,false,false,milliseconds(1500)));
+    check("equipment disabled shows immediately",!WaitForFirstOutfit(false,false,false,milliseconds(0)));
     Actor base{0xfff00002,0},old{0xff004346,pl.x},fresh{0xff0041d9,pl.x},normal{0xff004000,pl.x};
     old.base=fresh.base=&base;normal.base=&n;
     TES::GetSingleton()->refs={&old,&normal};
+    {
+        using namespace Bodies;
+        Actor marker{0xff003333,pl.x},prior{0xff005555,pl.x+3500},spawn{0xff003334,pl.x+3500};
+        prior.base=spawn.base=&base;
+        g_spawnOrigin={prior.x};
+        check("missing marker defers body",!PositionBodyMarker(nullptr,g_spawnOrigin));
+        check("unmoved marker cannot spawn near local",!PositionBodyMarker(&marker,g_spawnOrigin));
+        marker.x=prior.x;
+        Authority::localSpace=2;
+        check("marker in prior world relocates before spawning",!PositionBodyMarker(&marker,g_spawnOrigin)&&command.find(".moveto player")!=std::string::npos);
+        Authority::localSpace=1;
+        check("position confirmed at remote",PositionBodyMarker(&marker,g_spawnOrigin));
+        TES::GetSingleton()->refs.push_back(&prior);
+        beginSpawn(9,base.id);
+        TES::GetSingleton()->refs.push_back(&spawn);
+        check("distant lookup excludes prior and local",FindNearbyActor(base.id,g_beforeSpawn,&g_spawnOrigin)==&spawn);
+        TES::GetSingleton()->refs.resize(2);
+        g_spawnOrigin=pl.GetPosition();
+    }
     beginSpawn(9,base.id);
     TES::GetSingleton()->refs.push_back(&fresh);
     check("spawn excludes older high FormID",Bodies::FindNearbyActor(base.id,Bodies::g_beforeSpawn)==&fresh);
     Bodies::g_spawnPending=true;Bodies::g_spawnFor=9;
     {
         using namespace Bodies;
-        std::unordered_set<unsigned> remotes;
+        std::unordered_map<unsigned,bool> remotes;
+        auto IsNearLocalPlayer=[](bool near,int){return near;};
+        struct Range {static int BodyDespawn(){return 1;}};
         Actor abandoned{0xff004498,pl.x};abandoned.base=&base;
         TES::GetSingleton()->refs.push_back(&abandoned);
         auto* actor=&abandoned;
-''' + block(main,'if (actor && !remotes.contains(g_spawnFor))')+r'''
+''' + block(main,'if (actor && (!remotes.contains(g_spawnFor)')+r'''
         check("remote left during spawn: unbound result removed",abandoned.deleted&&!fresh.deleted&&!old.deleted);
         TES::GetSingleton()->refs.pop_back();
         EndBodySpawn();
@@ -373,8 +416,23 @@ int main(){
     pl.x=1000;b.hostile=c.hostile=true;
     command.clear(); ShareAggro();check("idle: ShareAggro does not initiate",command.empty());
     n.combat=true; n.currentCombatTarget.ptr=&pl;
-    std::this_thread::sleep_for(milliseconds(1050)); ShareAggro();
+    GraphOverride::SetMirrorSpeed(&n,70);
+    GraphOverride::SetMirrorSpeed(&b,30);
+    ReleaseDriven(n.id);
+    check("release clears only returning actor",!GraphOverride::g_npcSlots[0].holder && GraphOverride::g_npcSlots[1].holder==&b);
+    command.clear();aggroNow+=seconds(1); ShareAggro();
     check("active: ShareAggro can switch",!command.empty());
+    command.clear();
+    for(int i=0;i<9;++i){aggroNow+=seconds(4);ShareAggro();}
+    check("stable target no repeated startcombat",command.empty());
+    n.currentCombatTarget.ptr=&normal;aggroNow+=seconds(1);ShareAggro();
+    check("companion target preserved",command.empty());
+    n.currentCombatTarget.ptr=&pl;b.dead=true;aggroNow+=seconds(1);ShareAggro();
+    check("skip nearest dead body",command=="63.startcombat 7");
+    b.dead=false;command.clear();aggroNow+=seconds(1);ShareAggro();
+    check("cooldown survives candidate change",command.empty());
+    aggroNow+=seconds(4);ShareAggro();
+    check("nearest hostile independent of iteration",command=="63.startcombat 5");
     g_bodies[9]=fresh.id;
     std::this_thread::sleep_until(Bodies::g_spawnAt+milliseconds(5200));
     Bodies::SweepOrphanBodies();

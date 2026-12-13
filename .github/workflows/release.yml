@@ -12,7 +12,37 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      reuse: ${{ steps.source.outputs.reuse }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A packaging-only follow-up can name the parent commit's tested run.
+          subject=$(git log -1 --format=%s)
+          if [[ "$subject" =~ ^Repackage\ run\ ([0-9]+): ]]; then
+            run=${BASH_REMATCH[1]}
+            git diff --quiet HEAD^ HEAD -- . ':(exclude).github/workflows/release.yml'
+            api="repos/$GITHUB_REPOSITORY/actions/runs/$run"
+            test "$(gh api "$api" --jq .head_sha)" = "$(git rev-parse HEAD^)"
+            test "$(gh api "$api" --jq .event)" = push
+            test "$(gh api "$api/jobs" --jq '[.jobs[] | select(.conclusion=="success" and (.name=="client" or .name=="server")) | .name] | sort | join(",")')" = client,server
+            echo "reuse=$run" >> "$GITHUB_OUTPUT"
+          fi
+
   client:
+    needs: plan
+    if: needs.plan.outputs.reuse == ''
     runs-on: windows-2022
     timeout-minutes: 85
     steps:
@@ -52,6 +82,8 @@ jobs:
           retention-days: 30
 
   server:
+    needs: plan
+    if: needs.plan.outputs.reuse == ''
     runs-on: windows-2022
     timeout-minutes: 65
     steps:
@@ -86,11 +118,16 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [client, server]
-    if: github.repository == 'banner90/FathersFallout_banner' && github.ref == 'refs/heads/release/coop-relay-0.30.1'
+    needs: [plan, client, server]
+    if: >-
+      always() && !cancelled() && needs.plan.result == 'success' &&
+      github.repository == 'banner90/FathersFallout_banner' &&
+      github.ref == 'refs/heads/release/coop-relay-0.30.1' &&
+      (needs.plan.outputs.reuse != '' || (needs.client.result == 'success' && needs.server.result == 'success'))
     runs-on: windows-2022
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@v6
         with:
@@ -98,8 +135,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.plan.outputs.reuse || github.run_id }}
       - name: Package and verify
         run: |
+          Rename-Item -LiteralPath artifacts/server/licenses -NewName dependency-licenses
+          foreach ($file in 'client/F4MPClient.dll','server/CoopRelayServer.exe','server/GameNetworkingSockets.dll') {
+            if (!(Test-Path -LiteralPath "artifacts/$file" -PathType Leaf)) { throw "Missing $file" }
+          }
           foreach ($part in 'client','server') {
             Copy-Item LICENSE,NOTICE,LICENSES,RELEASE.md "artifacts/$part" -Recurse
             Compress-Archive -Path "artifacts/$part/*" -DestinationPath "CoopRelay-0.30.1-$part-win64.zip"

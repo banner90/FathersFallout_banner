@@ -192,7 +192,7 @@ namespace F4MP::Wars::Teams
                 if (ImGuiMCP::Button(picked ? "Head out" : "Pick a side first")) open = false;
                 ImGuiMCP::EndDisabled();
                 ImGuiMCP::SameLine();
-                ImGuiMCP::TextDisabled("You can change this later in F1 (FathersFallout).");
+                ImGuiMCP::TextDisabled("You can change this later in F1 (Coop Relay).");
             }
             ImGuiMCP::End();
             g_window->IsOpen = open;

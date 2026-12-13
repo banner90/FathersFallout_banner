@@ -1,9 +1,9 @@
 -- CommonLibF4 (submodulo en lib/commonlibf4)
 includes("lib/commonlibf4")
 
-set_project("FathersFallout")
+set_project("Coop Relay")
 set_license("GPL-3.0")
-set_version("0.30.0")
+set_version("0.30.1")
 set_languages("c++23")
 set_warnings("allextra")
 
@@ -32,10 +32,10 @@ target("F4MPClient")
     -- Esta regla genera automaticamente la version del plugin de F4SE
     -- (adios al "incompatible") y despliega el DLL al juego.
     add_rules("commonlibf4.plugin", {
-        name = "FathersFallout",
-        author = "Copyright (C) 2026 FatherLamb",
-        contact = "FatherLamb (YouTube) - FathersFallout",
-        description = "FathersFallout - online co-op for Fallout 4"
+        name = "Coop Relay",
+        author = "banner90 (modified build)",
+        contact = "https://github.com/banner90/FathersFallout_banner",
+        description = "Coop Relay - unofficial modified co-op plugin"
     })
 
     add_files("src/**.cpp")

@@ -42,7 +42,7 @@ void SignalHandler(int) {
 }
 
 int UMain() {
-    spdlog::info("FathersFallout Server v1.0.0{}", g_wars ? " - Wasteland Wars" : "");
+    spdlog::info("Coop Relay 0.30.1 (unofficial modified build){}", g_wars ? " - Wasteland Wars" : "");
 
     uint16_t port = static_cast<uint16_t>(Config::getInstance().Port);
 
@@ -110,7 +110,7 @@ int main(int argc, char** argv) {
     auto console = spdlog::stdout_color_mt("console");
     auto err_logger = spdlog::stderr_color_mt("stderr");
 
-    spdlog::get("console")->info("FathersFallout  Copyright (C) 2026  FatherLamb \n"
+    spdlog::get("console")->info("FathersFallout - Copyright (C) 2026 FatherLamb \n"
                                  "Based on F4MP  Copyright (C) 2020  Alin Octavian, Benjamin Kyd \n"
                                  "This program comes with ABSOLUTELY NO WARRANTY. \n"
                                  "This is free software, and you are welcome to redistribute it \n"

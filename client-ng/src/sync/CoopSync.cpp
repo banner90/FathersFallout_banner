@@ -1106,7 +1106,7 @@ namespace F4MP::Coop
             if (fresh && !diff.empty()) {
                 std::string who = Appearance::NameOf(sender);
                 if (who.empty()) who = std::format("Player {}", sender);
-                const std::string text = std::format("FathersFallout: {}'s mods differ from yours. {}Things from those mods won't show for both of you.", who, diff);
+                const std::string text = std::format("Coop Relay: {}'s mods differ from yours. {}Things from those mods won't show for both of you.", who, diff);
                 REX::WARN("[LoadOrder] notice: {}", text);
                 RE::SendHUDMessage::ShowHUDMessage(text.c_str(), nullptr, false, false);
             }

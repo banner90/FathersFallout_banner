@@ -463,7 +463,7 @@ namespace F4MP::Wars
             return false;
         }
         if (!g_mode && g_world) {
-            Hud("FathersFallout: this is a Wasteland Wars save - play it from the launcher's WASTELAND WARS mode. Not connected.");
+            Hud("Coop Relay: this is a Wasteland Wars save - play it from the launcher's WASTELAND WARS mode. Not connected.");
             return false;
         }
         return true;

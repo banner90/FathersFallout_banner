@@ -260,7 +260,7 @@ namespace F4MP::Downed
             const auto choice = static_cast<Choice>(g_choice.exchange(static_cast<int>(Choice::None)));
             if (choice == Choice::Wait) {
                 if (g_window) g_window->IsOpen = false;
-                Hud("Waiting for a revive. The options are back in the F1 menu (FathersFallout).");
+                Hud("Waiting for a revive. The options are back in the F1 menu (Coop Relay).");
             } else if (choice == Choice::Respawn || choice == Choice::GiveUp) {
                 Resolve(choice);
                 return;

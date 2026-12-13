@@ -1,4 +1,10 @@
-# FathersFallout
+# Coop Relay 0.30.1
+
+Unofficial modified build by banner90 for Windows x64. See [the release guide](RELEASE.md) for the fork binaries and tests. The guide below describes the upstream project.
+
+F4MP - Copyright (C) 2020 Alin Octavian, Benjamin Kyd. F4MP rework by Jous99.
+
+## Upstream README
 
 **Online co-op for Fallout 4** - by FatherLamb (YouTube: FatherLamb)
 

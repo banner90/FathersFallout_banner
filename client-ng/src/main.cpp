@@ -250,7 +250,7 @@ namespace F4MP
 
     static void NotifyIntro()
     {
-        Notify("FathersFallout: finish the intro first - leave Vault 111 and save, then load that save to play co-op");
+        Notify("Coop Relay: finish the intro first - leave Vault 111 and save, then load that save to play co-op");
     }
 
     static std::string g_serverExe;            // FathersFallout.ini [Connect] ServerExe=
@@ -291,9 +291,9 @@ namespace F4MP
         // server is never taken for it, nor the other way round.
         if (g_serverExe.empty()) return false;
         if (Wars::Mode() ? IsProcessRunning(L"FathersFalloutWarsServer.exe")
-                         : IsProcessRunning(L"FathersFalloutServer.exe") || IsProcessRunning(L"F4MPServer.exe")) return false;
+                         : IsProcessRunning(L"CoopRelayServer.exe") || IsProcessRunning(L"FathersFalloutServer.exe") || IsProcessRunning(L"F4MPServer.exe")) return false;
         if (GetFileAttributesA(g_serverExe.c_str()) == INVALID_FILE_ATTRIBUTES) {
-            Notify("FathersFallout: ServerExe not found: " + g_serverExe);
+            Notify("Coop Relay: ServerExe not found: " + g_serverExe);
             return false;
         }
         const std::string dir = g_serverExe.substr(0, g_serverExe.find_last_of("\\/"));
@@ -307,7 +307,7 @@ namespace F4MP
                 dir.c_str(), &si, &pi);
             SetEnvironmentVariableA("FF_SERVER_PASSWORD", nullptr);
             if (!started) {
-                Notify("FathersFallout: could not start the server (error " + std::to_string(GetLastError()) + ")");
+                Notify("Coop Relay: could not start the server (error " + std::to_string(GetLastError()) + ")");
                 return false;
             }
             CloseHandle(pi.hThread);
@@ -318,7 +318,7 @@ namespace F4MP
                 return true;
             }
         }
-        Notify("FathersFallout: the server closed right after starting - run FathersFalloutServer.exe yourself to see why");
+        Notify("Coop Relay: the server closed right after starting - run CoopRelayServer.exe yourself to see why");
         return false;
     }
 
@@ -331,7 +331,7 @@ namespace F4MP
         PROCESSENTRY32W pe{ sizeof(pe) };
         bool stopped = false;
         for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
-            if (_wcsicmp(pe.szExeFile, L"FathersFalloutServer.exe") != 0 && _wcsicmp(pe.szExeFile, L"F4MPServer.exe") != 0) continue;
+            if (_wcsicmp(pe.szExeFile, L"CoopRelayServer.exe") != 0 && _wcsicmp(pe.szExeFile, L"FathersFalloutServer.exe") != 0 && _wcsicmp(pe.szExeFile, L"F4MPServer.exe") != 0) continue;
             if (HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pe.th32ProcessID)) {
                 stopped = TerminateProcess(h, 0) != 0 || stopped;
                 WaitForSingleObject(h, 3000);
@@ -361,7 +361,7 @@ namespace F4MP
             auto& net = Network::NetworkClient::GetInstance();
             if (net.IsConnected() || net.IsConnecting()) return;
             if (g_isHost && IsLocalAddress(g_serverAddr) && LaunchServer()) {
-                Notify("FathersFallout: started the co-op server");
+                Notify("Coop Relay: started the co-op server");
                 std::this_thread::sleep_for(std::chrono::seconds(1));
             }
             g_retriesLeft = a_retries;
@@ -371,21 +371,21 @@ namespace F4MP
                 // The host's Steam presence can take a moment to reach us: look again for ~1 min.
                 for (int attempt = 0; attempt < 12; ++attempt) {
                     if (net.Connect(g_serverAddr, static_cast<uint16_t>(g_serverPort))) {
-                        Notify("FathersFallout: connecting to " + net.GetTarget() + "...");
+                        Notify("Coop Relay: connecting to " + net.GetTarget() + "...");
                         return;
                     }
-                    if (attempt == 0) Notify("FathersFallout: " + net.GetLastError() + " - still looking...");
+                    if (attempt == 0) Notify("Coop Relay: " + net.GetLastError() + " - still looking...");
                     std::this_thread::sleep_for(std::chrono::seconds(5));
                     if (net.IsConnected() || net.IsConnecting()) return;
                 }
-                Notify("FathersFallout: " + net.GetLastError() + ". The host must be your Steam friend, in game and hosting "
+                Notify("Coop Relay: " + net.GetLastError() + ". The host must be your Steam friend, in game and hosting "
                        "(or type their friend code in the launcher).");
                 return;
             }
             if (net.Connect(g_serverAddr, static_cast<uint16_t>(g_serverPort)))
-                Notify(std::string("FathersFallout: connecting to ") + g_serverAddr + "...");
+                Notify(std::string("Coop Relay: connecting to ") + g_serverAddr + "...");
             else
-                Notify(std::string("FathersFallout: invalid server address ") + g_serverAddr);
+                Notify(std::string("Coop Relay: invalid server address ") + g_serverAddr);
         }).detach();
     }
 
@@ -394,8 +394,8 @@ namespace F4MP
         if (IsSteamAddress(g_serverAddr))
             return "Through Steam: the host must be in game with co-op hosting on. Both of you need Steam running.";
         if (IsLocalAddress(g_serverAddr))
-            return "No server is running on this PC. Start FathersFalloutServer.exe (or set ServerExe= in FathersFallout.ini), then press Connect.";
-        return "Check the host's IP, that the host's FathersFalloutServer.exe is running, and that UDP 7779 is forwarded to the host.";
+            return "No server is running on this PC. Start CoopRelayServer.exe (or set ServerExe= in FathersFallout.ini), then press Connect.";
+        return "Check the host's IP, that the host's CoopRelayServer.exe is running, and that UDP 7779 is forwarded to the host.";
     }
 
     // Called from the network thread: announce state changes, retry failed attempts.
@@ -416,15 +416,15 @@ namespace F4MP
                 Network::SteamLink::StopHosting();
             if (now == S::Connected) {
                 g_retriesLeft = 0;
-                Notify("FathersFallout: connected to " + net.GetTarget() + " as " + g_playerName);
+                Notify("Coop Relay: connected to " + net.GetTarget() + " as " + g_playerName);
                 if (net.ServerIsDedicated())
-                    Notify(net.ServerMadeMeHost() ? "FathersFallout: dedicated server - your game runs the shared world this session"
-                                                  : "FathersFallout: dedicated server - you joined the shared world");
+                    Notify(net.ServerMadeMeHost() ? "Coop Relay: dedicated server - your game runs the shared world this session"
+                                                  : "Coop Relay: dedicated server - you joined the shared world");
                 // Host: friends can now join through Steam too (the server keeps taking IP joins).
                 if (g_isHost && g_steamHosting && !net.IsSteam() && Network::SteamLink::Available() && !Network::SteamLink::IsHosting()) {
                     Network::SteamLink::StartHosting(net.Sockets(), static_cast<uint16_t>(g_serverPort), g_playerName);
                     if (Network::SteamLink::IsHosting()) {
-                        Notify("FathersFallout: Steam friends can join you now (launcher: JOIN THROUGH STEAM)");
+                        Notify("Coop Relay: Steam friends can join you now (launcher: JOIN THROUGH STEAM)");
                         static bool s_selfTest = GetPrivateProfileIntA("Debug", "SteamSelfTest", 0, IniPath().c_str()) != 0;
                         if (s_selfTest) { s_selfTest = false; Network::SteamLink::SelfTest(); }
                     }
@@ -437,29 +437,29 @@ namespace F4MP
                         !g_serverRestarted && !g_serverExe.empty()) {
                         // Our own server from an earlier session, started with another password.
                         g_serverRestarted = true;
-                        Notify("FathersFallout: restarting the co-op server with your new password...");
+                        Notify("Coop Relay: restarting the co-op server with your new password...");
                         std::thread([]() { StopLocalServer(); std::this_thread::sleep_for(std::chrono::seconds(1)); ConnectNow(2); }).detach();
                     } else if (err.find("Wrong password") != std::string::npos) {
-                        Notify("FathersFallout: wrong password for " + net.GetTarget() + " - ask the host for it and type it in the launcher (or F1 > Play together)");
+                        Notify("Coop Relay: wrong password for " + net.GetTarget() + " - ask the host for it and type it in the launcher (or F1 > Play together)");
                     } else if (err.find("uses a password") != std::string::npos || err.find("This host is playing") != std::string::npos) {
-                        Notify("FathersFallout: " + err);
+                        Notify("Coop Relay: " + err);
                     } else if (err.find("FathersFallout version") != std::string::npos || err.find("Protocol version") != std::string::npos) {
                         // Protocol numbers mean nothing to players: say it in words (the numbers stay in the log).
                         REX::INFO("[FathersFallout] refused by {}: {}", net.GetTarget(), err);
-                        Notify("FathersFallout: you and the host are on different FathersFallout updates - everyone needs the same one "
+                        Notify("Coop Relay: you and the host are on different FathersFallout updates - everyone needs the same one "
                                "(latest: github.com/FLHNM/FathersFallout/releases)");
                     } else {
-                        Notify("FathersFallout: " + net.GetTarget() + " turned us away: " + err);
+                        Notify("Coop Relay: " + net.GetTarget() + " turned us away: " + err);
                     }
                 } else if (s_prev == S::Connecting || net.LastCloseWasAttempt()) {
                     if (g_retriesLeft > 0) {
-                        Notify("FathersFallout: no answer from " + net.GetTarget() + ", retrying...");
+                        Notify("Coop Relay: no answer from " + net.GetTarget() + ", retrying...");
                         s_retryAt = steady_clock::now() + seconds(3);
                     } else {
-                        Notify("FathersFallout: could not connect to " + net.GetTarget() + ". " + ConnectHint());
+                        Notify("Coop Relay: could not connect to " + net.GetTarget() + ". " + ConnectHint());
                     }
                 } else {
-                    Notify("FathersFallout: lost connection (" + net.GetLastError() + ")");
+                    Notify("Coop Relay: lost connection (" + net.GetLastError() + ")");
                 }
             }
             s_prev = now;
@@ -1239,7 +1239,7 @@ namespace F4MP
         Network::SteamLink::FindHost(std::to_string(a_host), name, err);
         if (net.IsConnected() || net.IsConnecting()) {
             if (net.IsConnected() && !IsHost() && net.GetTarget().find(name) != std::string::npos) return;   // there already
-            Notify("FathersFallout: you're in a co-op session already - disconnect (F1) to join " + name);
+            Notify("Coop Relay: you're in a co-op session already - disconnect (F1) to join " + name);
             return;
         }
         g_isHost = false;
@@ -1248,7 +1248,7 @@ namespace F4MP
         auto* pl = RE::PlayerCharacter::GetSingleton();
         if ((ui && ui->GetMenuOpen("MainMenu")) || !pl || !pl->parentCell) {
             g_pendingSteamJoin = a_host;
-            Notify("FathersFallout: load your save (Continue) to join " + name);
+            Notify("Coop Relay: load your save (Continue) to join " + name);
             REX::INFO("[Steam] join {} waits for a save to load", name);
             return;
         }
@@ -1262,7 +1262,7 @@ namespace F4MP
             GetPrivateProfileStringA(Wars::ConnectSection(), "Password", g_password, g_password, sizeof(g_password), ini.c_str());
         }
         Network::SteamLink::SetGuestPresence(name);
-        Notify("FathersFallout: joining " + name + " through Steam...");
+        Notify("Coop Relay: joining " + name + " through Steam...");
         REX::INFO("[Steam] joining {} ({}) from Steam", name, a_host);
         ConnectNow(5);
     }
@@ -3540,7 +3540,7 @@ namespace F4MP
     {
         // Campaign co-op only: Wasteland Wars has no host to run to (random starts, sides fighting).
         if (Wars::Mode()) {
-            if (!a_quiet) Notify("FathersFallout: Go to host is for campaign co-op only");
+            if (!a_quiet) Notify("Coop Relay: Go to host is for campaign co-op only");
             return false;
         }
         auto& net = Network::NetworkClient::GetInstance();
@@ -3548,7 +3548,7 @@ namespace F4MP
         auto remotes = net.GetRemotePlayers();
         auto it = remotes.find(hostId);
         if (!net.IsConnected() || IsHost() || it == remotes.end()) {
-            if (!a_quiet) Notify("FathersFallout: the host's position isn't known yet");
+            if (!a_quiet) Notify("Coop Relay: the host's position isn't known yet");
             return false;
         }
         const auto target = it->second;
@@ -3579,19 +3579,19 @@ namespace F4MP
         else if (sameSpace && a_quiet) {
             // Joining in the same worldspace but far away: no automatic trip. The game's cow is a
             // black screen that took 80-110 s in testing and over 5 minutes for a guest.
-            Notify(std::format("FathersFallout: the host is {:.0f} m away - walk over, or use Go to host in the menu",
+            Notify(std::format("Coop Relay: the host is {:.0f} m away - walk over, or use Go to host in the menu",
                 distance * 0.0142875f));
             REX::INFO("[FathersFallout] joined {:.0f} units from the host in the same worldspace: no automatic trip", distance);
             return false;
         } else if (travel.empty()) {
-            Notify("FathersFallout: can't travel to the host's location (unknown place)");
+            Notify("Coop Relay: can't travel to the host's location (unknown place)");
             REX::WARN("[FathersFallout] go to host: no editor id for space {:#x}", target.cellId);
             return false;
         }
         REX::INFO("[FathersFallout] go to host {} at {:.0f} {:.0f} {:.0f} (space {:#x}): {}", hostId, target.x, target.y, target.z,
             target.cellId, travel.empty() ? "same space" : travel);
-        Notify(travel.empty() ? "FathersFallout: travelling to the host..."
-                              : "FathersFallout: travelling to the host - the black screen can take a minute or two");
+        Notify(travel.empty() ? "Coop Relay: travelling to the host..."
+                              : "Coop Relay: travelling to the host - the black screen can take a minute or two");
         {
             std::lock_guard l(g_travelLock);
             g_travelTarget = target;
@@ -3644,7 +3644,7 @@ namespace F4MP
             };
             for (auto& c : cmds) RE::Console::ExecuteCommand(c.c_str());
             REX::INFO("[FathersFallout] arrived next to the host ({:.0f} {:.0f} {:.0f})", x, y, target.z);
-            Notify("FathersFallout: you're next to the host");
+            Notify("Coop Relay: you're next to the host");
         });
     }
 
@@ -3686,9 +3686,9 @@ namespace F4MP
                 F4SE::GetTaskInterface()->AddTask([]() {
                     const auto file = Appearance::SaveCurrentAsCharacter(g_newCharacterName);
                     if (!file.empty() && Appearance::SelectCharacter(file)) {
-                        Notify("FathersFallout: created " + Appearance::MyLookName() + " - you now play as this character");
+                        Notify("Coop Relay: created " + Appearance::MyLookName() + " - you now play as this character");
                     } else {
-                        Notify("FathersFallout: could not save the new character (see FathersFallout.log)");
+                        Notify("Coop Relay: could not save the new character (see FathersFallout.log)");
                     }
                     g_charactersDirty = true;
                 });
@@ -3716,6 +3716,7 @@ namespace F4MP
         if (!g_serverExe.empty()) return;
         const std::string plugins = IniPath().substr(0, IniPath().find_last_of("\\/"));
         const std::string candidates[] = {
+            plugins + "\\server\\CoopRelayServer.exe",
             plugins + "\\server\\FathersFalloutServer.exe",
             plugins + "\\F4MP-server\\FathersFalloutServer.exe",
             plugins + "\\F4MP-server\\F4MPServer.exe",
@@ -3747,8 +3748,8 @@ namespace F4MP
                 ImGuiMCP::SameLine();
                 // Day here, night there: the host's time of day and weather right now.
                 if (ImGuiMCP::Button("Sync time with host"))
-                    Notify(Coop::SyncTimeWithHost() ? "FathersFallout: time of day synced with the host"
-                                                    : "FathersFallout: the host hasn't sent its time yet - try again in a moment");
+                    Notify(Coop::SyncTimeWithHost() ? "Coop Relay: time of day synced with the host"
+                                                    : "Coop Relay: the host hasn't sent its time yet - try again in a moment");
                 ImGuiMCP::SameLine();
             }
             if (ImGuiMCP::Button("Disconnect")) net.Disconnect();
@@ -3832,7 +3833,7 @@ namespace F4MP
                 ConnectNow(2);
             }
             if (g_serverExe.empty())
-                ImGuiMCP::TextWrapped("Start FathersFalloutServer.exe first (or set ServerExe= in FathersFallout.ini to have it started for you).");
+                ImGuiMCP::TextWrapped("Start CoopRelayServer.exe first (or set ServerExe= in FathersFallout.ini to have it started for you).");
             else
                 ImGuiMCP::TextDisabled("Starts the server for you: %s", g_serverExe.c_str());
             if (Network::SteamLink::Available()) {
@@ -3869,7 +3870,7 @@ namespace F4MP
             const std::string label = c.name + (c.female ? "  (female)" : "  (male)");
             if (ImGuiMCP::RadioButton(label.c_str(), c.selected)) {
                 Appearance::SelectCharacter(c.file);
-                Notify("FathersFallout: you now play as " + c.name);
+                Notify("Coop Relay: you now play as " + c.name);
                 g_charactersDirty = true;
             }
             ImGuiMCP::SameLine();
@@ -3883,8 +3884,8 @@ namespace F4MP
 
         if (ImGuiMCP::Button("Save the character I'm playing")) {
             F4SE::GetTaskInterface()->AddTask([]() {
-                if (Appearance::SaveMyLook()) Notify("FathersFallout: saved " + Appearance::MyLookName() + " - you now play as this character");
-                else Notify("FathersFallout: could not save this character (see FathersFallout.log)");
+                if (Appearance::SaveMyLook()) Notify("Coop Relay: saved " + Appearance::MyLookName() + " - you now play as this character");
+                else Notify("Coop Relay: could not save this character (see FathersFallout.log)");
                 g_charactersDirty = true;
             });
         }
@@ -3897,7 +3898,7 @@ namespace F4MP
             g_newCharacterName = s_newName;
             g_creatingCharacter = true;
             F4SE::GetTaskInterface()->AddTask([]() { RE::Console::ExecuteCommand("showlooksmenu player 1"); });
-            Notify("FathersFallout: close this menu (F1) and make your character; it is saved when you finish");
+            Notify("Coop Relay: close this menu (F1) and make your character; it is saved when you finish");
         }
         ImGuiMCP::EndDisabled();
         ImGuiMCP::TextDisabled("Opens the character editor. It changes the face of the character you are playing,");
@@ -3907,7 +3908,9 @@ namespace F4MP
     static void __stdcall RenderMenu()
     {
         auto& net = Network::NetworkClient::GetInstance();
-        ImGuiMCP::TextDisabled("FathersFallout by FatherLamb - Copyright (C) 2026 FatherLamb");
+        ImGuiMCP::TextDisabled("Coop Relay 0.30.1 (modified)");
+        ImGuiMCP::TextDisabled("FathersFallout - Copyright (C) 2026 FatherLamb");
+        ImGuiMCP::TextDisabled("F4MP - Copyright (C) 2020 Alin Octavian, Benjamin Kyd. Rework by Jous99.");
         Downed::RenderMenu();
         Wars::MyCamp::RenderMenu();
         RenderPlayTogether();
@@ -4083,7 +4086,7 @@ namespace F4MP
             return;
         }
         F4SEMenuFramework::AddHudElement(OnFrameHud);
-        F4SEMenuFramework::SetSection("FathersFallout");
+        F4SEMenuFramework::SetSection("Coop Relay");
         F4SEMenuFramework::AddSectionItem("Menu", RenderMenu);
         F4SEMenuFramework::AddHudElement(RenderHud);
         Wars::Teams::Init();   // Wasteland Wars: the choose-your-side window
@@ -4212,7 +4215,9 @@ F4SE_PLUGIN_LOAD(const F4SE::LoadInterface* a_f4se)
 {
     F4MP::CrashLog::KeepPreviousLog();
     F4SE::Init(a_f4se, { .trampoline = true, .trampolineSize = 2048 });
-    REX::INFO("[FathersFallout] FathersFallout by FatherLamb - Copyright (C) 2026 FatherLamb (GPL v3 + NOTICE)");
+    REX::INFO("Coop Relay 0.30.1 (modified)");
+    REX::INFO("FathersFallout - Copyright (C) 2026 FatherLamb");
+    REX::INFO("F4MP - Copyright (C) 2020 Alin Octavian, Benjamin Kyd. Rework by Jous99. (GPL v3 + NOTICE)");
     REX::INFO("[FathersFallout] plugin loaded (CommonLibF4)");
     F4MP::CrashLog::Install();
     F4MP::Wars::Init(F4MP::IniPath());   // Wasteland Wars only when the launcher asked for it, this launch only

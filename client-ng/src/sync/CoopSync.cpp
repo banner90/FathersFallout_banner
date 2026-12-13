@@ -1309,6 +1309,8 @@ namespace F4MP::Coop
                 // A stage we applied from the network, still settling (the console's setstage runs later): not ours.
                 if (std::any_of(g_pendingQuestCheck.begin(), g_pendingQuestCheck.end(), [&](const auto& c) { return c.quest == fid; })) continue;
                 it->second = stage;
+                // An unloaded quest can reset to zero. Peers only apply forward progress.
+                if (!stage) continue;
                 if (g_questBaseline && SendsQuestProgress(host)) {
                     // Host announces; a client asks the host to make it official (opt-in: in own-save
                     // co-op a joiner's quests are their own world's, e.g. a new game's intro stages).

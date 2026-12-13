@@ -190,23 +190,23 @@ std::vector<Camp::Item> ALife::CampItems(const Camp& a_c) const
         return out;
     }
     // An older wars_world.json (no camps in it): near the game's own NPC spots.
-    std::vector<Node::Spot> near;
+    std::vector<Node::Spot> nearbySpots;
     for (const auto& o : m_nodes[a_c.node].spawns) {
         const float d = std::hypot(o.x - mid.x, o.y - mid.y);
-        if (d > 90.0f && d < kCampRadius && std::abs(o.z - mid.z) < 200.0f) near.push_back(o);
+        if (d > 90.0f && d < kCampRadius && std::abs(o.z - mid.z) < 200.0f) nearbySpots.push_back(o);
     }
-    std::sort(near.begin(), near.end(), [&](const Node::Spot& a, const Node::Spot& b) {
+    std::sort(nearbySpots.begin(), nearbySpots.end(), [&](const Node::Spot& a, const Node::Spot& b) {
         return std::hypot(a.x - mid.x, a.y - mid.y) < std::hypot(b.x - mid.x, b.y - mid.y);
     });
     const int n = std::min<int>(a_c.level, static_cast<int>(list.size()));
     for (int i = 0; i < n; ++i) {
         const float turn = static_cast<float>(i) * 2.39996f + static_cast<float>(a_c.node % 7) * 0.9f;   // golden angle
         float x, y, z;
-        if (i < static_cast<int>(near.size())) {
+        if (i < static_cast<int>(nearbySpots.size())) {
             // Next to an NPC spot, not on it (someone spawns there).
-            x = near[i].x + std::cos(turn) * 70.0f;
-            y = near[i].y + std::sin(turn) * 70.0f;
-            z = near[i].z;
+            x = nearbySpots[i].x + std::cos(turn) * 70.0f;
+            y = nearbySpots[i].y + std::sin(turn) * 70.0f;
+            z = nearbySpots[i].z;
         } else {
             const float r = 150.0f + 55.0f * static_cast<float>(i % 4);
             x = mid.x + std::cos(turn) * r;
@@ -214,7 +214,7 @@ std::vector<Camp::Item> ALife::CampItems(const Camp& a_c) const
             // The ground's height there: as at the nearest place the game put an NPC (on a slope, closer beats flat).
             z = mid.z;
             float best = std::hypot(x - mid.x, y - mid.y);
-            for (const auto& o : near)
+            for (const auto& o : nearbySpots)
                 if (const float d = std::hypot(x - o.x, y - o.y); d < best) { best = d; z = o.z; }
         }
         // Facing the middle (the game's heading: 0 = north, clockwise).

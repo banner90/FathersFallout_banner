@@ -440,7 +440,7 @@ void ALife::Think(Squad& a_s)
     } else {
         // Places within reach (breadth-first, d.roam links; raids look a little further).
         const int reach = roll(m_rng) < d.raidChance ? d.roam + 1 : d.roam;
-        std::vector<int> near;
+        std::vector<int> nearbyNodes;  // 'near' is a Windows SDK macro
         std::vector<int> depth(m_nodes.size(), -1);
         std::queue<int> q;
         q.push(a_s.at);
@@ -448,7 +448,7 @@ void ALife::Think(Squad& a_s)
         while (!q.empty()) {
             int c = q.front();
             q.pop();
-            if (c != a_s.at) near.push_back(c);
+            if (c != a_s.at) nearbyNodes.push_back(c);
             if (depth[c] >= reach) continue;
             for (int l : m_nodes[c].links)
                 if (depth[l] < 0) { depth[l] = depth[c] + 1; q.push(l); }
@@ -468,7 +468,7 @@ void ALife::Think(Squad& a_s)
         }
         if (target < 0) {
             if (a_s.at != a_s.home && roll(m_rng) < 0.5f) target = a_s.home;
-            else if (!near.empty()) target = near[std::uniform_int_distribution<size_t>(0, near.size() - 1)(m_rng)];
+            else if (!nearbyNodes.empty()) target = nearbyNodes[std::uniform_int_distribution<size_t>(0, nearbyNodes.size() - 1)(m_rng)];
         }
     }
     if (target < 0 || target == a_s.at) { camp(1.0f); return; }

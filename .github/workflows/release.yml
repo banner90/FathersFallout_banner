@@ -1,0 +1,116 @@
+name: Coop Relay Windows
+on:
+  push:
+    branches: ['release/coop-relay-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: relay-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  client:
+    runs-on: windows-2022
+    timeout-minutes: 85
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Check handoff, player bodies and quest polling
+        run: python -B tests/check_npc_ai.py
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: '3.1.3'
+      - name: Build F4SE plugin and symbols
+        working-directory: client-ng
+        run: |
+          xmake f -y -a x64 -m releasedbg
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          xmake build -y -j 3 F4MPClient
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -Type Directory ../dist/client, ../dist/symbols
+          foreach ($file in 'F4MPClient.dll','F4MPClient.map','F4MPClient.pdb') {
+            $match = @(Get-ChildItem build -File -Recurse -Filter $file)
+            if ($match.Count -ne 1) { throw "Expected one $file" }
+            $dest = if ($file.EndsWith('.dll')) { '../dist/client' } else { '../dist/symbols' }
+            Copy-Item -LiteralPath $match[0].FullName -Destination $dest
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client
+          path: dist/client
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: symbols
+          path: dist/symbols
+          if-no-files-found: error
+          retention-days: 30
+
+  server:
+    runs-on: windows-2022
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install server dependencies and build
+        run: |
+          $vcpkg = $env:VCPKG_INSTALLATION_ROOT
+          & "$vcpkg/vcpkg.exe" install gamenetworkingsockets:x64-windows spdlog:x64-windows --clean-after-build
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake -S server -B server/build -G "Visual Studio 17 2022" -A x64 "-DCMAKE_TOOLCHAIN_FILE=$vcpkg/scripts/buildsystems/vcpkg.cmake"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build server/build --config RelWithDebInfo --parallel 3
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -Type Directory dist/server, dist/server/licenses
+          Copy-Item server/build/RelWithDebInfo/FathersFalloutServer.exe dist/server/CoopRelayServer.exe
+          Copy-Item "$vcpkg/installed/x64-windows/bin/*.dll" dist/server
+          foreach ($license in Get-ChildItem "$vcpkg/installed/x64-windows/share/*/copyright" -File) {
+            Copy-Item -LiteralPath $license.FullName -Destination "dist/server/licenses/$($license.Directory.Name).txt"
+          }
+      - name: Exercise three clients, reconnects and stalled output
+        run: |
+          $env:RELAY_BIN = (Resolve-Path dist/server).Path
+          python -B tests/check_local_session.py --modified
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B tests/check_local_session.py --modified --stall --overflow
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server
+          path: dist/server
+          if-no-files-found: error
+
+  release:
+    needs: [client, server]
+    if: github.repository == 'banner90/FathersFallout_banner' && github.ref == 'refs/heads/release/coop-relay-0.30.1'
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Package and verify
+        run: |
+          foreach ($part in 'client','server') {
+            Copy-Item LICENSE,NOTICE,LICENSES,RELEASE.md "artifacts/$part" -Recurse
+            Compress-Archive -Path "artifacts/$part/*" -DestinationPath "CoopRelay-0.30.1-$part-win64.zip"
+          }
+          Get-FileHash *.zip -Algorithm SHA256 | ForEach-Object {
+            "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)"
+          } | Set-Content SHA256SUMS.txt -Encoding ascii
+          if ((Get-Content SHA256SUMS.txt).Count -ne 2) { throw 'Missing archive' }
+      - name: Create the tested prerelease once
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $assets = (Get-ChildItem *.zip).FullName
+          gh release create v0.30.1-alpha @assets SHA256SUMS.txt --target $env:GITHUB_SHA --prerelease --title "Coop Relay 0.30.1 Alpha" --notes-file RELEASE.md

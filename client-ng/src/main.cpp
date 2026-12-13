@@ -1867,9 +1867,10 @@ namespace F4MP
     {
         // Every game, for the NPCs it runs (sync/Authority): in an area a guest's game runs, its enemies
         // ignored the host until shot.
-        if (g_bodies.empty()) return;
+        struct Switch { uint32_t from, to; std::chrono::steady_clock::time_point at; };
+        static std::unordered_map<uint32_t, Switch> s_switched;
+        if (g_bodies.empty()) { s_switched.clear(); return; }
         static auto s_next = std::chrono::steady_clock::now();
-        static std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> s_switched;
         const auto now = std::chrono::steady_clock::now();
         if (now < s_next) return;
         s_next = now + std::chrono::seconds(1);
@@ -1886,7 +1887,7 @@ namespace F4MP
                 isPlayer.insert(a);
             }
         }
-        if (players.size() < 2) return;
+        if (players.size() < 2) { s_switched.clear(); return; }
         auto dist2 = [](RE::Actor* a, RE::Actor* b) {
             const auto p = a->GetPosition(), q = b->GetPosition();
             return (p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y) + (p.z - q.z) * (p.z - q.z);
@@ -1909,30 +1910,43 @@ namespace F4MP
             }
         }
         int switches = 0;
+        std::unordered_set<uint32_t> active;
         for (auto& h : lists->highActorHandles) {
             auto npc = h.get();
             if (!npc || isPlayer.count(npc.get()) || npc->IsDead(false) || !npc->IsInCombat()) continue;
-            if (!Authority::IOwn(npc.get()) || g_drivenOwner.contains(npc->GetFormID())) continue;   // a mirror: its owner decides
-            auto tgt = npc->currentCombatTarget.get();
-            if (!tgt || !isPlayer.count(tgt.get())) continue;
             const uint32_t nid = npc->GetFormID();
-            if (auto it = s_switched.find(nid); it != s_switched.end() && now - it->second < std::chrono::seconds(4)) continue;
-            RE::Actor* best = tgt.get();
-            float bestD = dist2(npc.get(), best);
-            for (auto* p : players) {
-                const float d = dist2(npc.get(), p);
-                // Only onto a player it is hostile to: a settler squabbling with a body (a stray replayed shot) was
-                // handed to the host, who then stayed "in combat" with a friendly and couldn't sit.
-                if (d < bestD * 0.36f && npc->GetHostileToActor(p)) { best = p; bestD = d; }   // at least 40% closer
+            if (!Authority::IOwn(npc.get()) || g_drivenOwner.contains(nid)) continue;
+            auto tgt = npc->currentCombatTarget.get();
+            // Leave native fights with companions and other NPCs alone.
+            if (!tgt || !isPlayer.count(tgt.get())) continue;
+            auto it = s_switched.find(nid);
+            if (it != s_switched.end()) {
+                active.insert(nid);
+                if (it->second.from && it->second.from != tgt->GetFormID()) {
+                    REX::INFO("[Coop] {:#x} requested {:#x} observed {:#x}", nid, it->second.to, tgt->GetFormID());
+                    it->second.from = 0;
+                }
+                if (now - it->second.at < std::chrono::seconds(4)) continue;
             }
-            if (best == tgt.get()) continue;
+            RE::Actor* best = nullptr;
+            float bestD = tgt->IsDead(false) ? 4000.0f * 4000.0f : dist2(npc.get(), tgt.get()) * 0.36f;
+            for (auto* p : players) {
+                if (p == tgt.get() || p->IsDeleted() || p->IsDead(false) || p->IsDisabled() || !p->Get3D()) continue;
+                const float d = dist2(npc.get(), p);
+                if (d < bestD && npc->GetHostileToActor(p)) { best = p; bestD = d; }
+            }
+            if (!best) { active.erase(nid); continue; }
+            if (switches >= 4) continue;
+            if (it != s_switched.end() && it->second.from == tgt->GetFormID() && it->second.to == best->GetFormID()) continue;
             char cmd[64];
             snprintf(cmd, sizeof(cmd), "%X.startcombat %X", nid, best->GetFormID());
             RE::Console::ExecuteCommand(cmd);
-            s_switched[nid] = now;
+            active.insert(nid);
+            s_switched[nid] = { tgt->GetFormID(), best->GetFormID(), now };
             REX::INFO("[Coop] {:#x} turns from {:#x} to closer player {:#x}", nid, tgt->GetFormID(), best->GetFormID());
-            if (++switches >= 4) break;
+            ++switches;
         }
+        std::erase_if(s_switched, [&](const auto& item) { return !active.contains(item.first); });
     }
 
     static std::chrono::steady_clock::time_point g_lastLoading{};   // last loading screen (or stall)
@@ -2853,7 +2867,7 @@ namespace F4MP
         int idleKicks = 0;   // StepWatch walk kicks in a row that brought no footstep
         int moveRefused = 0;  // ticks moveStart was refused in a row
         int gaitTries = 0;    // ticks the gait event was refused in a row (~1 s: taken as set)
-        bool channelsOff = false; bool bodyLike = false;   // Speed/Direction unbound (SetPosition mode): its own walk can't run
+
         bool aiOn = false; RE::NiPoint3 aiOffset{}; float aiAngle = 0.0f; std::chrono::steady_clock::time_point aiAt{}, aiMarkerAt{};
         bool haveSample = false; RE::NiPoint3 sample{}, vel{}; std::chrono::steady_clock::time_point sampleAt{};
     };
@@ -2995,7 +3009,10 @@ namespace F4MP
     {
         // Invalidate hit routing before any command can resume local AI.
         Coop::ReleaseNpcMirror(localFid);
-        // Give the NPC its own AI back (we had it on a do-nothing package).
+        GraphOverride::SetMirror(localFid, false);
+        GraphOverride::ClearMirrorSpeed(localFid);
+        g_npcAnim.erase(localFid);
+        FreeMarker(localFid);
         char cmd[48];
         snprintf(cmd, sizeof(cmd), "%X.evp", localFid);
         RE::Console::ExecuteCommand(cmd);
@@ -3004,12 +3021,7 @@ namespace F4MP
             armed = std::chrono::steady_clock::now() - it->second < std::chrono::seconds(5);
             g_drivenArmedAt.erase(it);
         }
-        GraphOverride::SetMirror(localFid, false);
-        g_npcAnim.erase(localFid);
-        // Back on its own AI with Speed unbound: Speed from how it really moves (else it slid wherever it walked).
         if (auto* f = RE::TESForm::GetFormByID(localFid); auto* a = f ? f->As<RE::Actor>() : nullptr) {
-            GraphOverride::ReleaseMirrorSpeed(a);
-            FreeMarker(localFid);
             if (armed) ResumeFight(a);
         }
         if (auto it = g_npcDamageMult.find(localFid); it != g_npcDamageMult.end()) {
@@ -3289,11 +3301,7 @@ namespace F4MP
             const float dist = std::sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
             RE::TESObjectREFR* marker = g_npcAiMove && myChar ? MarkerFor(local) : nullptr;
             if (marker) {
-                if (anim.channelsOff) {   // switched over live: its graph needs its own Speed back
-                    anim.channelsOff = false;
-                    GraphOverride::ClearMirrorSpeed(actor);
-                    actor->Reset3D(false, 0, true, 0);
-                }
+                GraphOverride::ClearMirrorSpeed(local);
                 if (dist > 600.0f) actor->SetPosition(goal, true);   // too far behind (blocked, a jump): on the spot
                 const bool ownerMoves = s.speed > 10.0f;
                 const bool run = (s.flags & Network::kNpcRunning) || s.speed > 150.0f;
@@ -3363,19 +3371,8 @@ namespace F4MP
                 actor->SetHeading(anim.heading);
             }
 
-            // Animation: same bIsSynced trick as player bodies, so the graph honors Speed.
+            // NPCs can become locally authoritative again. Never sever their native graph bindings.
             anim.smoothSpeed = anim.smoothSpeed * 0.8f + s.speed * 0.2f;
-            actor->SetGraphVariableBool("bIsSynced", true);
-            actor->SetGraphVariableFloat("Speed", anim.smoothSpeed);
-            // Its own AI's wish to turn (we set the heading) kept it stepping round on the spot; walking is forward.
-            if (g_mirrorOff & 0x10) {   // test: exactly as bodies (Speed/Direction only; turning left to the engine)
-                if (!anim.bodyLike) { anim.bodyLike = true; actor->Reset3D(false, 0, true, 0); }
-                GraphOverride::DetachMovementChannels(actor);
-            } else {
-                GraphOverride::DetachMirrorChannels(actor);
-                actor->SetGraphVariableFloat("TurnDelta", 0.0f);
-            }
-            anim.channelsOff = true;
             GraphOverride::SetMirrorSpeed(actor, anim.smoothSpeed * g_npcSpeedMult);
             mirroredNow.push_back(actor);
             const bool wantMoving = anim.moving ? (anim.smoothSpeed > 8.0f) : (anim.smoothSpeed > 30.0f);

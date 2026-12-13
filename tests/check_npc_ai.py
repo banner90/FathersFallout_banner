@@ -16,6 +16,8 @@ def block(s, marker):
         i+=1
         depth += (s[i]=='{')-(s[i]=='}')
     return s[start:i+1]
+graph = (src/'sync/GraphOverride.cpp').read_text(encoding='utf-8')
+assert 'DetachMirrorChannels' not in main+graph and 's.measured' not in graph
 cpp = r'''
 #include <atomic>
 #include <vector>
@@ -85,7 +87,15 @@ struct Console {static void ExecuteCommand(const char* cmd){command=cmd;}};
 }
 namespace REX {template<class... T> void INFO(T...){}}
 namespace REX {template<class... T> void WARN(T...){}}
-namespace GraphOverride {void SetMirror(unsigned,bool){} void ReleaseMirrorSpeed(RE::Actor*){}}
+auto aggroNow=steady_clock::now();
+namespace GraphOverride {
+void SetMirror(unsigned,bool){}
+using Holder=RE::Actor;
+Holder* HolderOf(RE::Actor* a){return a;}
+''' + block(graph,'struct NpcSlot') + r''';
+NpcSlot g_npcSlots[3];
+''' + block(graph,'void SetMirrorSpeed(') + block(graph,'void ClearMirrorSpeed(') + r'''
+}
 void FreeMarker(unsigned){}
 bool g_bodyTrace=false;
 std::unordered_map<unsigned,unsigned> g_bodies{{5,5},{7,7}},g_drivenOwner,g_npcAnim;
@@ -102,7 +112,7 @@ namespace Damage { void ReleaseNpcMirror(unsigned); }
 namespace Coop=Damage;
 namespace Network {struct NpcStateMsg { unsigned flags=0; }; constexpr unsigned kNpcCompanion=1;}
 ''' + block(main,'static bool PreferOtherNpcState(')+r'''
-''' + '\n'.join(block(main,'static void '+fn+'(') for fn in ['ResumeFight','ReleaseDriven','ShareAggro']) + r'''
+''' + '\n'.join(block(main,'static void '+fn+'(').replace('std::chrono::steady_clock::now()', 'aggroNow') if fn=='ShareAggro' else block(main,'static void '+fn+'(') for fn in ['ResumeFight','ReleaseDriven','ShareAggro']) + r'''
 #include <algorithm>
 using Clock=steady_clock;
 namespace AimHook{void Forget(RE::Actor*){}}
@@ -373,8 +383,23 @@ int main(){
     pl.x=1000;b.hostile=c.hostile=true;
     command.clear(); ShareAggro();check("idle: ShareAggro does not initiate",command.empty());
     n.combat=true; n.currentCombatTarget.ptr=&pl;
-    std::this_thread::sleep_for(milliseconds(1050)); ShareAggro();
+    GraphOverride::SetMirrorSpeed(&n,70);
+    GraphOverride::SetMirrorSpeed(&b,30);
+    ReleaseDriven(n.id);
+    check("release clears only returning actor",!GraphOverride::g_npcSlots[0].holder && GraphOverride::g_npcSlots[1].holder==&b);
+    command.clear();aggroNow+=seconds(1); ShareAggro();
     check("active: ShareAggro can switch",!command.empty());
+    command.clear();
+    for(int i=0;i<9;++i){aggroNow+=seconds(4);ShareAggro();}
+    check("stable target no repeated startcombat",command.empty());
+    n.currentCombatTarget.ptr=&normal;aggroNow+=seconds(1);ShareAggro();
+    check("companion target preserved",command.empty());
+    n.currentCombatTarget.ptr=&pl;b.dead=true;aggroNow+=seconds(1);ShareAggro();
+    check("skip nearest dead body",command=="63.startcombat 7");
+    b.dead=false;command.clear();aggroNow+=seconds(1);ShareAggro();
+    check("cooldown survives candidate change",command.empty());
+    aggroNow+=seconds(4);ShareAggro();
+    check("nearest hostile independent of iteration",command=="63.startcombat 5");
     g_bodies[9]=fresh.id;
     std::this_thread::sleep_until(Bodies::g_spawnAt+milliseconds(5200));
     Bodies::SweepOrphanBodies();

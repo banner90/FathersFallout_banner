@@ -79,6 +79,8 @@ namespace F4MP::Coop
     // Host side: current Health of an actor, for NpcStateMsg.
     float GetHealth(RE::Actor* actor);
 
+    void UpdateBodyReveal(uint32_t pid, RE::Actor* body, bool newlyBound);
+
     // A body has the equipment its player last sent (or none was sent yet). Drawing the weapon
     // waits for this: a draw cut short by the weapon's 3D rebuild left the body half-drawn.
     bool EquipmentSettled(uint32_t playerId, uint32_t bodyId);

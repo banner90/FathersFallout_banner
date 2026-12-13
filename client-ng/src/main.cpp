@@ -482,7 +482,7 @@ namespace F4MP
     static std::atomic<bool> g_creatingCharacter{ false };   // "Create a new character" waits for LooksMenu to close
     static std::string g_newCharacterName;   // [Debug] BodyTrace=1: log remote body movement 4x/s
 
-    static RE::Actor* FindNearbyActor(uint32_t baseFormId, const std::unordered_set<uint32_t>& exclude);
+    static RE::Actor* FindNearbyActor(uint32_t baseFormId, const std::unordered_set<uint32_t>& exclude, const RE::NiPoint3* center = nullptr);
     static bool GoToHost(bool a_quiet);
 
     // Calls an Actor script function on a_actor. Its script object found by type (Preston's is a subclass of
@@ -545,7 +545,7 @@ namespace F4MP
         }
         auto* pl = RE::PlayerCharacter::GetSingleton();
         auto* tes = RE::TES::GetSingleton();
-        if (!pl || !tes || g_npcMarker.size() >= 48) return nullptr;
+        if (!pl || !tes || g_npcMarker.size() >= (a_npc ? 48u : 49u)) return nullptr;
         const auto now = std::chrono::steady_clock::now();
         auto scan = [&](bool a_take) {
             RE::TESObjectREFR* found = nullptr;
@@ -1468,12 +1468,12 @@ namespace F4MP
     // old body it had just removed, and the 3 new ones stood around until the leftover sweep).
     static std::unordered_set<uint32_t> g_despawned;
 
-    static RE::Actor* FindNearbyActor(uint32_t baseFormId, const std::unordered_set<uint32_t>& exclude)
+    static RE::Actor* FindNearbyActor(uint32_t baseFormId, const std::unordered_set<uint32_t>& exclude, const RE::NiPoint3* center)
     {
         auto* pl = RE::PlayerCharacter::GetSingleton();
         auto* tes = RE::TES::GetSingleton();
         if (!pl || !tes || !pl->GetParentCell()) return nullptr;
-        const RE::NiPoint3 pos = pl->GetPosition();
+        const RE::NiPoint3 pos = center ? *center : pl->GetPosition();
 
         // FormIDs can be reused. Use the ID only as a tie-break after exclusions.
         // Every loaded cell, not only the player's: outside, placeatme near a cell edge puts the actor in the
@@ -1595,13 +1595,39 @@ namespace F4MP
         g_spawnFor = 0;
     }
 
+    static RE::NiPoint3 g_spawnOrigin{};
+    static uint32_t g_spawnSpace = 0;
+
+    // Key zero is reserved for body placement. Never fall back to the local player
+    // while the persistent marker is pending or the console is still moving it.
+    static bool PositionBodyMarker(RE::TESObjectREFR* marker, const RE::NiPoint3& target)
+    {
+        if (!marker || marker->IsDisabled() || marker->IsDeleted()) return false;
+        char cmd[96];
+        const auto space = Authority::LocalSpace();
+        if (space && Authority::SpaceOf(marker) != space) {
+            // setpos alone cannot move a persistent marker between worlds.
+            std::snprintf(cmd, sizeof(cmd), "%X.moveto player", marker->GetFormID());
+            RE::Console::ExecuteCommand(cmd);
+            return false;
+        }
+        auto move = [&](char axis, float value) {
+            std::snprintf(cmd, sizeof(cmd), "%X.setpos %c %.2f", marker->GetFormID(), axis, value);
+            RE::Console::ExecuteCommand(cmd);
+        };
+        move('x', target.x);
+        move('y', target.y);
+        move('z', target.z);
+        return marker->GetPosition().GetDistance(target) <= 8.0f;
+    }
+
     static void RememberExistingBodies(uint32_t baseId)
     {
         g_beforeSpawn.clear();
         auto* pl = RE::PlayerCharacter::GetSingleton();
         auto* tes = RE::TES::GetSingleton();
         if (!pl || !tes || !pl->GetParentCell()) return;
-        tes->ForEachReferenceInRange(pl->GetPosition(), 800.0f, [&](RE::TESObjectREFR* ref) {
+        tes->ForEachReferenceInRange(g_spawnOrigin, 800.0f, [&](RE::TESObjectREFR* ref) {
             auto* base = ref ? ref->GetObjectReference() : nullptr;
             if (base && base->GetFormID() == baseId && !ref->IsDeleted() && ref->As<RE::Actor>())
                 g_beforeSpawn.insert(ref->GetFormID());
@@ -1665,7 +1691,7 @@ namespace F4MP
         }
     }
 
-    struct LateSpawn { uint32_t base; std::chrono::steady_clock::time_point at; int left; };
+    struct LateSpawn { uint32_t base; std::chrono::steady_clock::time_point at; int left; uint32_t space; RE::NiPoint3 origin; std::unordered_set<uint32_t> before; };
     static std::vector<LateSpawn> g_lateSpawns;   // spawns given up on (see "late body" in the body tick)
     static std::chrono::steady_clock::time_point g_travelHoldUntil;   // no body spawns before (fast travel)
     static std::chrono::steady_clock::time_point g_travelGoneAt;      // when we let a fast travel go
@@ -2184,6 +2210,7 @@ namespace F4MP
             auto* form = RE::TESForm::GetFormByID(fid);
             auto* actor = form ? form->As<RE::Actor>() : nullptr;
             if (!actor) continue;
+            Coop::UpdateBodyReveal(pid, actor, false);
             liveBodies.push_back(actor);
             GraphOverride::Install(actor);
             AimHook::InstallSpine(actor);
@@ -2732,9 +2759,10 @@ namespace F4MP
             const auto t = std::chrono::steady_clock::now();
             std::erase_if(g_lateSpawns, [&](auto& l) { return t - l.at > std::chrono::seconds(30); });
             for (auto& l : g_lateSpawns) {
-                if (l.left <= 0) continue;
+                if (l.left <= 0 || l.space != Authority::LocalSpace()) continue;
                 auto claimed = ClaimedFormIds();
-                if (auto* late = FindNearbyActor(l.base, claimed); late && (!g_spawnPending || l.base != g_spawnBase)) {
+                claimed.insert(l.before.begin(), l.before.end());
+                if (auto* late = FindNearbyActor(l.base, claimed, &l.origin); late && (!g_spawnPending || l.base != g_spawnBase)) {
                     DespawnBody(late->GetFormID());
                     --l.left;
                     REX::INFO("[FathersFallout] late body {:#x} from a spawn given up on: removed", late->GetFormID());
@@ -2744,28 +2772,29 @@ namespace F4MP
 
         // 2. Finish a pending spawn (placeatme is asynchronous).
         if (g_spawnPending) {
-            const float waited = std::chrono::duration<float>(std::chrono::steady_clock::now() - g_spawnAt).count();
-            if (waited > 0.4f) {
+            {
+                const float waited = std::chrono::duration<float>(std::chrono::steady_clock::now() - g_spawnAt).count();
                 auto exclude = ClaimedFormIds();
                 exclude.insert(g_beforeSpawn.begin(), g_beforeSpawn.end());
-                RE::Actor* actor = FindNearbyActor(g_spawnBase, exclude);
-                // Not there yet: right after a load placeatme took longer
-                // than 0.4 s. Giving up at once let SweepOrphanBodies delete the late body as a "leftover",
-                // and the next spawn the same way: the friend's body flickered out after travelling.
+                RE::Actor* actor = g_spawnSpace == Authority::LocalSpace() ? FindNearbyActor(g_spawnBase, exclude, &g_spawnOrigin) : nullptr;
+                // Poll from the first tick, but allow a slow load three seconds to finish.
                 if (!actor && waited < 3.0f) return;
                 if (!actor) {
                     REX::WARN("[FathersFallout] body for player {} didn't appear within 3 s; trying again", g_spawnFor);
-                    g_lateSpawns.push_back({ g_spawnBase, std::chrono::steady_clock::now(), 1 });
+                    g_lateSpawns.push_back({ g_spawnBase, std::chrono::steady_clock::now(), 1, g_spawnSpace, g_spawnOrigin, g_beforeSpawn });
                 }
                 if (actor && RE::TESForm::GetFormByID(actor->GetFormID()) != actor) {
                     // The respawn check looks bodies up by FormID; if that can't find this actor
                     // it would be "lost" every tick. Refuse it loudly instead.
                     REX::WARN("[FathersFallout] spawned actor {:#x} not resolvable by FormID; not using it", actor->GetFormID());
-                } else if (actor && !remotes.contains(g_spawnFor)) {
+                } else if (actor && (!remotes.contains(g_spawnFor) || !IsNearLocalPlayer(remotes.at(g_spawnFor), Range::BodyDespawn()))) {
                     // The player left while placeatme was pending. This reference
                     // passed both the pre-spawn and currently claimed exclusions.
                     DespawnBody(actor->GetFormID());
                 } else if (actor) {
+                    Coop::UpdateBodyReveal(g_spawnFor, actor, true);
+                    const auto& latest = remotes.at(g_spawnFor);
+                    actor->SetPosition({ latest.x, latest.y, latest.z }, true);
                     g_bodies[g_spawnFor] = actor->GetFormID();
                     g_bodyBase[g_spawnFor] = g_spawnBase;
                     GraphOverride::AddBody(actor->GetFormID());   // no Talk prompt from the first frame
@@ -2827,6 +2856,11 @@ namespace F4MP
                 static std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> s_firstWanted;
                 const auto wanted = s_firstWanted.try_emplace(pid, std::chrono::steady_clock::now()).first->second;
                 if (!Appearance::GetBodyBase(pid) && std::chrono::steady_clock::now() - wanted < std::chrono::seconds(6)) continue;
+                auto* marker = MarkerFor(0);
+                const RE::NiPoint3 target{ pos.x, pos.y, pos.z };
+                if (!PositionBodyMarker(marker, target)) return;
+                g_spawnSpace = Authority::LocalSpace();
+                g_spawnOrigin = marker->GetPosition();
                 s_firstWanted.erase(pid);
                 ++g_spawnCount;
                 g_recentSpawns.push_back(std::chrono::steady_clock::now());
@@ -2843,12 +2877,12 @@ namespace F4MP
                 Appearance::TakeRespawnRequest(pid);
                 RememberExistingBodies(g_spawnBase);
                 char cmd[64];
-                snprintf(cmd, sizeof(cmd), "player.placeatme %X 1", g_spawnBase);
+                snprintf(cmd, sizeof(cmd), "%X.placeatme %X 1", marker->GetFormID(), g_spawnBase);
                 RE::Console::ExecuteCommand(cmd);
                 g_spawnPending = true;
                 g_spawnFor = pid;
                 g_spawnAt = std::chrono::steady_clock::now();
-                REX::INFO("[FathersFallout] spawning body for player {}", pid);
+                REX::INFO("[FathersFallout] spawning body for player {} at marker {:#x} ({:.0f}, {:.0f}, {:.0f})", pid, marker->GetFormID(), g_spawnOrigin.x, g_spawnOrigin.y, g_spawnOrigin.z);
                 break;
             }
         }

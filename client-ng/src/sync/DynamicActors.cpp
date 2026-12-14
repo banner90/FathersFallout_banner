@@ -42,17 +42,22 @@ namespace F4MP::DynamicActors
         std::unordered_set<uint32_t> g_ourClaimed;   // announced once: stay ours while they exist
         // mirror side
         std::unordered_map<uint64_t, Announce> g_announced;       // (owner, ref) -> latest announce
-        std::unordered_map<uint64_t, uint32_t> g_map;             // (owner, ref) -> local FormID
-        std::unordered_set<uint32_t> g_mappedLocal;                // local FormIDs we created
-        std::unordered_set<uint32_t> g_suppressed;
-        // Copies we removed: never "ours" afterwards, even if the game keeps the reference around for a while.
-        std::unordered_set<uint32_t> g_retired;
+        struct LocalCopy
+        {
+            uint32_t fid;
+            RE::ObjectRefHandle handle;   // a recycled FormID must never give control of a local resident
+        };
+        std::unordered_map<uint64_t, LocalCopy> g_map;
+        std::unordered_map<uint32_t, uint64_t> g_mappedLocal;   // local FormID -> (owner, ref)
+        std::unordered_map<uint32_t, RE::ObjectRefHandle> g_suppressed;
+        std::unordered_map<uint32_t, RE::ObjectRefHandle> g_retired;
         std::unordered_set<uint64_t> g_companionKeys;   // (owner, owner's FormID) announced as a companion
         bool g_suppress = true;
 
         struct InFlight
         {
             uint64_t key = 0;
+            uint32_t spawnFormId = 0;
             std::unordered_set<uint32_t> before;
             Clock::time_point at;
         };
@@ -64,6 +69,42 @@ namespace F4MP::DynamicActors
         {
             auto* f = id ? RE::TESForm::GetFormByID(id) : nullptr;
             return f ? f->As<T>() : nullptr;
+        }
+
+        RE::Actor* CurrentActor(uint32_t fid, const RE::ObjectRefHandle& handle)
+        {
+            if (!handle) return nullptr;
+            auto ref = handle.get();
+            auto* actor = ref ? ref->As<RE::Actor>() : nullptr;
+            return actor && !actor->IsDeleted() && actor->GetFormID() == fid && Lookup<RE::Actor>(fid) == actor ? actor : nullptr;
+        }
+
+        uint64_t MappedKey(uint32_t fid)
+        {
+            auto i = g_mappedLocal.find(fid);
+            if (i == g_mappedLocal.end()) return 0;
+            auto m = g_map.find(i->second);
+            return m != g_map.end() && m->second.fid == fid && CurrentActor(fid, m->second.handle) ? i->second : 0;
+        }
+
+        bool Retired(uint32_t fid)
+        {
+            auto it = g_retired.find(fid);
+            return it != g_retired.end() && CurrentActor(fid, it->second);
+        }
+
+        void PruneCopies()
+        {
+            // Forget stale identities before a new placement can reuse a local ID.
+            std::erase_if(g_map, [](const auto& item) {
+                const auto& copy = item.second;
+                if (CurrentActor(copy.fid, copy.handle)) return false;
+                g_mappedLocal.erase(copy.fid);
+                return true;
+            });
+            auto gone = [](const auto& item) { return !CurrentActor(item.first, item.second); };
+            std::erase_if(g_retired, gone);
+            std::erase_if(g_suppressed, gone);
         }
 
         RE::PlayerCharacter* Player() { return RE::PlayerCharacter::GetSingleton(); }
@@ -78,7 +119,7 @@ namespace F4MP::DynamicActors
         bool IsCoopActor(RE::TESObjectREFR* ref)
         {
             const uint32_t fid = ref->GetFormID();
-            if (GetPlayerIdForBody(fid) != 0 || g_mappedLocal.contains(fid) || g_retired.contains(fid)) return true;
+            if (GetPlayerIdForBody(fid) != 0 || MappedKey(fid) || Retired(fid)) return true;
             auto* base = ref->GetObjectReference();
             const uint32_t b = base ? base->GetFormID() : 0;
             return b == 0x00000007 || b == 0x0003C62E || b == 0x0018E8F2 || b >= 0xFFF00000;
@@ -134,6 +175,45 @@ namespace F4MP::DynamicActors
             return 0;
         }
 
+        bool MatchesSpawn(RE::Actor* actor, RE::TESForm* source)
+        {
+            if (!source || actor->IsDisabled()) return false;
+            // A leveled spawn can have a temporary base. Check the template chain and
+            // face donor as well as the direct base, just as SpawnFormFor does.
+            auto* npc = actor->GetNPC();
+            if (!npc) return false;
+            auto* base = actor->GetObjectReference();
+            auto* templ = actor->GetTemplateActorBase();
+            auto* face = npc->GetRootFaceNPC();
+            auto matches = [&](RE::TESForm* form) {
+                if (!form) return false;
+                if (base == form || templ == form || face == form) return true;
+                RE::TESForm* cur = npc;
+                for (int i = 0; cur && i < 8; ++i) {
+                    if (cur == form) return true;
+                    auto* t = cur->As<RE::TESNPC>();
+                    cur = t ? t->baseTemplateForm : nullptr;
+                }
+                return false;
+            };
+            if (source->Is(RE::ENUM_FORM_ID::kNPC_)) return matches(source);
+            // A list may have resolved to a concrete NPC. Don't accept an arbitrary
+            // nearby runtime actor just because the announcement named a list.
+            std::unordered_set<RE::TESForm*> seen;
+            auto inList = [&](auto&& self, RE::TESForm* form, int depth) -> bool {
+                if (!form || depth > 8) return false;
+                if (matches(form)) return true;
+                auto* list = form->As<RE::TESLevCharacter>();
+                if (!list || !seen.insert(form).second) return false;
+                for (int i = 0; list->leveledLists && i < list->baseListCount; ++i)
+                    if (self(self, list->leveledLists[i].form, depth + 1)) return true;
+                for (int i = 0; list->scriptAddedLists && i < list->scriptListCount; ++i)
+                    if (auto* entry = list->scriptAddedLists[i]; entry && self(self, entry->form, depth + 1)) return true;
+                return false;
+            };
+            return source->Is(RE::ENUM_FORM_ID::kLVLN) && inList(inList, source, 0);
+        }
+
         // A copy we just placed, in the half second before it's mapped: it looked like a spawn of our own,
         // was announced and its gear sent, and the other game made a copy of the copy.
         bool IsPendingCopy(uint32_t fid)
@@ -159,12 +239,11 @@ namespace F4MP::DynamicActors
             vm->DispatchMethodCall(handle, "ObjectReference", "BlockActivation", nullptr, true, true);
         }
 
-        void RemoveLocal(uint32_t fid)
+        void RemoveLocal(const LocalCopy& copy)
         {
-            // The copy stays in the world until the disable takes effect: in that moment it looked like a spawn
-            // of our own and was announced back as ours. Retired = never ours again.
-            g_retired.insert(fid);
-            if (auto* ref = Lookup<RE::TESObjectREFR>(fid)) {
+            if (auto* ref = CurrentActor(copy.fid, copy.handle)) {
+                // Keep ignoring this particular actor until the disable takes effect.
+                g_retired[copy.fid] = copy.handle;
                 ref->Disable();
                 ref->SetWantsDelete(true);
                 ref->MarkAsDeleted();
@@ -259,26 +338,23 @@ namespace F4MP::DynamicActors
     RE::Actor* Resolve(uint32_t ownerId, uint32_t ownerRefId)
     {
         auto it = g_map.find(Key(ownerId, ownerRefId));
-        return it == g_map.end() ? nullptr : Lookup<RE::Actor>(it->second);
+        return it == g_map.end() ? nullptr : CurrentActor(it->second.fid, it->second.handle);
     }
 
     bool IsMirrorCopy(uint32_t localFormId)
     {
-        return g_mappedLocal.contains(localFormId) || g_retired.contains(localFormId) || IsPendingCopy(localFormId);
+        return MappedKey(localFormId) || Retired(localFormId) || IsPendingCopy(localFormId);
     }
 
-    bool IsOurAnnounced(uint32_t localFormId) { return g_ourClaimed.contains(localFormId) && !g_mappedLocal.contains(localFormId); }
+    bool IsOurAnnounced(uint32_t localFormId) { return g_ourClaimed.contains(localFormId) && !MappedKey(localFormId); }
 
     bool OwnerOf(uint32_t localFormId, uint32_t& ownerId, uint32_t& ownerRefId)
     {
-        if (!g_mappedLocal.contains(localFormId)) return false;
-        for (auto& [key, local] : g_map)
-            if (local == localFormId) {
-                ownerId = static_cast<uint32_t>(key >> 32);
-                ownerRefId = static_cast<uint32_t>(key);
-                return true;
-            }
-        return false;
+        const auto key = MappedKey(localFormId);
+        if (!key) return false;
+        ownerId = static_cast<uint32_t>(key >> 32);
+        ownerRefId = static_cast<uint32_t>(key);
+        return true;
     }
 
     void ClientTick()
@@ -287,24 +363,30 @@ namespace F4MP::DynamicActors
         if (!pl) return;
         const auto now = Clock::now();
 
+        PruneCopies();
+
         // 1. Finish a spawn: the new actor is the runtime actor that wasn't there before. Looked for from the
         //    next frame on: placeatme puts it at our feet, and waiting a fixed half second before moving it
         //    showed every copy popping up next to the player and vanishing again.
         RE::Actor* found = nullptr;
-        if (g_inFlight && now - g_flight.at > std::chrono::milliseconds(30))
+        if (g_inFlight && now - g_flight.at > std::chrono::milliseconds(30)) {
+            auto* source = RE::TESForm::GetFormByID(g_flight.spawnFormId);
             ForEachRuntimeActor(2000.0f, [&](RE::Actor* a) {
-                if (!found && !g_flight.before.contains(a->GetFormID()) && !IsCoopOwned(a)) found = a;
+                if (!found && !g_flight.before.contains(a->GetFormID()) && !IsCoopOwned(a) && MatchesSpawn(a, source)) found = a;
             });
+        }
         if (g_inFlight && (found || now - g_flight.at > std::chrono::milliseconds(500))) {
             g_inFlight = false;
             auto ann = g_announced.find(g_flight.key);
-            if (found && ann != g_announced.end()) {
+            const auto handle = found ? found->GetHandle() : RE::ObjectRefHandle{};
+            if (found && ann != g_announced.end() && ann->second.spawnFormId == g_flight.spawnFormId &&
+                handle && CurrentActor(found->GetFormID(), handle) == found) {
                 found->InitiateDoNothingPackage();
                 found->StopCombat();
                 found->SetPosition(ann->second.pos, true);
                 found->SetHeading(ann->second.angleZ);
-                g_map[g_flight.key] = found->GetFormID();
-                g_mappedLocal.insert(found->GetFormID());
+                g_map[g_flight.key] = { found->GetFormID(), handle };
+                g_mappedLocal[found->GetFormID()] = g_flight.key;
                 if (g_companionKeys.contains(g_flight.key)) BlockActivation(found);
                 REX::INFO("[Dynamic] player {} actor {:#x} -> local {:#x} (from {:#x})", g_flight.key >> 32,
                     static_cast<uint32_t>(g_flight.key), found->GetFormID(), ann->second.spawnFormId);
@@ -320,7 +402,7 @@ namespace F4MP::DynamicActors
             if (now - it->second.lastSeen > kForgetAfter) {
                 if (auto m = g_map.find(it->first); m != g_map.end()) {
                     RemoveLocal(m->second);
-                    g_mappedLocal.erase(m->second);
+                    g_mappedLocal.erase(m->second.fid);
                     g_map.erase(m);
                 }
                 if (g_companionKeys.erase(it->first))   // dismissed, or its player left
@@ -331,14 +413,6 @@ namespace F4MP::DynamicActors
                 ++it;
             }
         }
-        for (auto it = g_map.begin(); it != g_map.end();) {   // local copy vanished (cell unload)
-            auto* a = Lookup<RE::Actor>(it->second);
-            if (!a || a->IsDeleted()) { g_mappedLocal.erase(it->second); it = g_map.erase(it); }
-            else ++it;
-        }
-
-        // Removed copies the game has freed: the runtime ID may come back as a spawn of our own.
-        std::erase_if(g_retired, [](uint32_t fid) { return Lookup<RE::TESObjectREFR>(fid) == nullptr; });
 
         // Our own announced actors that are gone: a reused runtime ID mustn't count as ours.
         for (auto it = g_lastAnnounced.begin(); it != g_lastAnnounced.end();) {
@@ -354,6 +428,7 @@ namespace F4MP::DynamicActors
                 if (Dist2(a.pos, pl->GetPosition()) > Range::Loaded() * Range::Loaded()) continue;
                 g_flight = {};
                 g_flight.key = key;
+                g_flight.spawnFormId = a.spawnFormId;
                 ForEachRuntimeActor(2000.0f, [&](RE::Actor* x) { g_flight.before.insert(x->GetFormID()); });
                 g_flight.at = now;
                 g_inFlight = true;
@@ -375,8 +450,10 @@ namespace F4MP::DynamicActors
                     ghosts.push_back(a);
             });
             for (auto* a : ghosts) {
+                const auto handle = a->GetHandle();
+                if (!handle || CurrentActor(a->GetFormID(), handle) != a) continue;
                 a->Disable();
-                if (g_suppressed.insert(a->GetFormID()).second)
+                if (g_suppressed.emplace(a->GetFormID(), handle).second)
                     REX::INFO("[Dynamic] disabled local-only runtime actor {:#x} (another player owns this area)", a->GetFormID());
             }
         }
@@ -385,6 +462,14 @@ namespace F4MP::DynamicActors
     bool& SuppressLocalSpawns() { return g_suppress; }
     uint32_t MappedCount() { return static_cast<uint32_t>(g_map.size()); }
     uint32_t SuppressedCount() { return static_cast<uint32_t>(g_suppressed.size()); }
+
+    void OnGameLoaded()
+    {
+        // No placement started in the previous world may claim an actor from the new save.
+        g_inFlight = false;
+        g_flight = {};
+        PruneCopies();
+    }
 
     void Reset()
     {
@@ -396,8 +481,8 @@ namespace F4MP::DynamicActors
         g_lastAnnounced.clear();
         g_ourClaimed.clear();
         // Our own spawns we hid while another player ran the area: back in our world.
-        for (uint32_t fid : g_suppressed)
-            if (auto* a = Lookup<RE::Actor>(fid); a && a->IsDisabled() && !a->IsDeleted()) a->Enable(false);
+        for (const auto& [fid, handle] : g_suppressed)
+            if (auto* a = CurrentActor(fid, handle); a && a->IsDisabled()) a->Enable(false);
         g_suppressed.clear();
         g_retired.clear();
         g_inFlight = false;

@@ -51,6 +51,7 @@ namespace F4MP::DynamicActors
     bool& SuppressLocalSpawns();   // menu toggle (default on)
     uint32_t MappedCount();
     uint32_t SuppressedCount();
+    void OnGameLoaded();   // discard pending placement and stale handles without deleting actors
     void Reset();
     // ObjectReference.BlockActivation(true, true): no prompt, E does nothing (copies of other players' things).
     void BlockActivationOf(RE::TESObjectREFR* ref);

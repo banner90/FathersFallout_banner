@@ -1463,11 +1463,20 @@ namespace F4MP
     static const uint32_t kBodyBaseFemale = 0x0018E8F2;
     static uint32_t g_spawnBase = kBodyBaseMale;
 
-    // Finds an actor of the given base near the player that isn't claimed yet.
-    // Bodies we removed: never taken again as a "new" body (a body rebuilt for a new look took the
-    // old body it had just removed, and the 3 new ones stood around until the leftover sweep).
-    static std::unordered_set<uint32_t> g_despawned;
+    // An actor can still be visible during deletion. A later actor may reuse its
+    // FormID, so remember the specific weak handle without pinning the old actor.
+    static std::deque<std::pair<uint32_t, RE::ObjectRefHandle>> g_despawned;
 
+    static bool WasDespawned(RE::TESObjectREFR* ref)
+    {
+        const auto fid = ref->GetFormID();
+        for (auto it = g_despawned.rbegin(); it != g_despawned.rend(); ++it) {
+            if (it->first == fid && it->second.get().get() == ref) return true;
+        }
+        return false;
+    }
+
+    // Find an unclaimed actor of the given base near the placement point.
     static RE::Actor* FindNearbyActor(uint32_t baseFormId, const std::unordered_set<uint32_t>& exclude, const RE::NiPoint3* center)
     {
         auto* pl = RE::PlayerCharacter::GetSingleton();
@@ -1483,8 +1492,7 @@ namespace F4MP
             if (ref && ref != static_cast<RE::TESObjectREFR*>(pl)) {
                 auto* base = ref->GetObjectReference();
                 if (base && base->GetFormID() == baseFormId && exclude.find(ref->GetFormID()) == exclude.end() &&
-                    !g_despawned.contains(ref->GetFormID()) &&
-                    !ref->IsDeleted() && !ref->IsDisabled() &&
+                    !ref->IsDeleted() && !ref->IsDisabled() && !WasDespawned(ref) &&
                     (!found || ref->GetFormID() > found->GetFormID())) {
                     if (auto* a = ref->As<RE::Actor>()) found = a;
                 }
@@ -1651,8 +1659,8 @@ namespace F4MP
         auto* ref = form ? form->As<RE::TESObjectREFR>() : nullptr;
         if (!ref) return;
         AimHook::Forget(ref->As<RE::Actor>());
-        if (g_despawned.size() > 512) g_despawned.clear();
-        g_despawned.insert(fid);
+        if (g_despawned.size() >= 512) g_despawned.pop_front();
+        g_despawned.emplace_back(fid, ref->GetHandle());
         ref->Disable();
         ref->SetWantsDelete(true);
         ref->MarkAsDeleted();
@@ -2792,6 +2800,10 @@ namespace F4MP
                     // passed both the pre-spawn and currently claimed exclusions.
                     DespawnBody(actor->GetFormID());
                 } else if (actor) {
+                    if (g_bodyTrace) {
+                        REX::INFO("[Trace] bound p{} form {:#x} handle {:#x} after {:.2f}s, {} pre-existing",
+                            g_spawnFor, actor->GetFormID(), actor->GetHandle().get_handle(), waited, g_beforeSpawn.size());
+                    }
                     Coop::UpdateBodyReveal(g_spawnFor, actor, true);
                     const auto& latest = remotes.at(g_spawnFor);
                     actor->SetPosition({ latest.x, latest.y, latest.z }, true);

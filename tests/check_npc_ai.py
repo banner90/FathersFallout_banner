@@ -23,6 +23,7 @@ assert '"%X.placeatme %X 1", marker->GetFormID(), g_spawnBase' in main
 cpp = r'''
 #include <atomic>
 #include <vector>
+#include <deque>
 #include <cstdio>
 #include <chrono>
 #include <unordered_map>
@@ -37,6 +38,12 @@ enum class ACTOR_VALUE_MODIFIER{kDamage};
 struct NiPoint3 { float x=0,y=0,z=0; float GetDistance(NiPoint3 v){return std::abs(x-v.x);} };
 struct Actor;
 struct Handle { Actor* ptr=nullptr; struct Ref{Actor* ptr;Actor* get(){return ptr;} Actor* operator->()const{return ptr;} operator Actor*()const{return ptr;}};Ref get(){return {ptr};} Actor* operator->()const{return ptr;} operator Actor*() const{return ptr;} };
+struct ObjectRefHandle {
+    unsigned key;
+    static inline unsigned next = 0;
+    static inline std::unordered_map<unsigned,Actor*> live;
+    Handle::Ref get() const {auto i=live.find(key);return {i==live.end()?nullptr:i->second};}
+};
 struct Actor {
     unsigned id; float x; bool hostile=true, combat=false, loaded=true, dead=false;
     Handle currentCombatTarget;
@@ -48,6 +55,12 @@ struct Actor {
     Actor* GetObjectReference(){return base;}
     Actor* GetParentCell(){return this;}
     bool IsDeleted(){return deleted;}
+    unsigned handle=0;
+    ObjectRefHandle GetHandle(){
+        if(!handle)handle=++ObjectRefHandle::next;
+        ObjectRefHandle::live[handle]=this;
+        return {handle};
+    }
     void Disable(){disabled=true;}
     void SetWantsDelete(bool){}
     void MarkAsDeleted(){deleted=true;}
@@ -126,7 +139,8 @@ std::unordered_set<unsigned> g_beforeSpawn;
 RE::NiPoint3 g_spawnOrigin;
 ''' + block(main,'static bool PositionBodyMarker(')+r'''
 ''' + block(main,'static void RememberExistingBodies(')+r'''
-std::unordered_set<unsigned> g_dummies,g_despawned;
+std::unordered_set<unsigned> g_dummies;
+''' + main[main.index('static std::deque<std::pair<uint32_t, RE::ObjectRefHandle>> g_despawned;'):main.index('    // Find an unclaimed actor')] + r'''
 bool g_spawnPending=false;
 unsigned g_spawnFor=0;
 ''' + block(main,'static void EndBodySpawn(')+r'''
@@ -370,6 +384,38 @@ int main(){
     }
     Bodies::DespawnBody(old.id);
     check("normal rebuild excludes deleted old model",old.disabled&&old.deleted&&Bodies::FindNearbyActor(base.id,{})==&fresh);
+    {
+        using namespace Bodies;
+        auto& refs=TES::GetSingleton()->refs;
+        const auto previous=refs;
+        for(unsigned id:{0xff000f7eu,0xff005794u,0xff005782u,0xff00577au}){
+            Actor removed{id,pl.x},replacement{id,pl.x};
+            removed.base=replacement.base=&base;
+            refs={&removed};
+            DespawnBody(id);
+            removed.disabled=removed.deleted=false; // delayed removal
+            check("retiring instance still excluded",!FindNearbyActor(base.id,{}));
+            refs.clear();
+            RememberExistingBodies(base.id);
+            refs={&replacement};
+            check("same FormID, new instance accepted",FindNearbyActor(base.id,g_beforeSpawn)==&replacement);
+            g_bodies[10]=id;
+            check("claimed replacement excluded",!FindNearbyActor(base.id,ClaimedFormIds()));
+            g_bodies.erase(10);
+            RememberExistingBodies(base.id);
+            check("pre-existing replacement excluded",!FindNearbyActor(base.id,g_beforeSpawn));
+            ObjectRefHandle::live.erase(removed.handle);
+            removed.handle=0;
+            refs={&removed}; // even storage can be reused after the handle expires
+            check("expired handle does not block reused storage",FindNearbyActor(base.id,{})==&removed);
+            removed.disabled=true;
+            check("disabled replacement excluded",!FindNearbyActor(base.id,{}));
+            removed.disabled=false;removed.deleted=true;
+            check("deleted replacement excluded",!FindNearbyActor(base.id,{}));
+        }
+        refs=previous;
+        EndBodySpawn();
+    }
     Actor late{0xff004400,pl.x+801};late.base=&base;
     TES::GetSingleton()->refs.push_back(&late);g_bodies[9]=fresh.id;
     check("late copy outside 800 not found",!Bodies::FindNearbyActor(base.id,Bodies::ClaimedFormIds()));

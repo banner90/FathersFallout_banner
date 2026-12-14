@@ -2910,7 +2910,11 @@ namespace F4MP::Coop
         Authority::Refresh();
         { SlowWatch w("inbox"); for (auto& item : net.DrainCoopInbox()) Dispatch(item); }
         SendOwnVitals();   // health on name tags works whatever the plugin lists
-        if (IsLoadOrderMismatch()) return;
+        if (IsLoadOrderMismatch()) {
+            // A reconnect may pause world sync, but never the running campaign rescue clock.
+            if (Downed::IsDown() && !Wars::Mode()) Downed::Tick();
+            return;
+        }
         if (g_settings.building) { SlowWatch w("workshop"); Workshop::Tick(); }
 
         if (g_settings.equipment) {
@@ -3001,7 +3005,7 @@ namespace F4MP::Coop
         g_deathReported.clear();
         Explosions::Reset();
         Dialogue::Reset();   // the player's own subtitle settings back
-        Downed::Reset();
+        Downed::OnDisconnected();
         Wars::MyCamp::Reset();
         g_pendingSnapshot.clear();
         g_questStages.clear();

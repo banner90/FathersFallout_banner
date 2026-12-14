@@ -727,6 +727,8 @@ public:
     // Why the last attempt/connection ended ("" if none), and "ip:port" of the last Connect.
     std::string GetLastError() { std::lock_guard<std::mutex> l(m_statusMutex); return m_lastError; }
     std::string GetTarget() { std::lock_guard<std::mutex> l(m_statusMutex); return m_target; }
+    // Stable across reconnects even when two Steam hosts use the same display name.
+    std::string SessionTarget() { std::lock_guard<std::mutex> l(m_statusMutex); return m_sessionTarget; }
     // True if the last close happened before the server accepted us (a failed attempt).
     bool LastCloseWasAttempt() const { return m_lastCloseWasAttempt; }
 
@@ -779,6 +781,7 @@ private:
     std::mutex m_statusMutex;
     std::string m_lastError;
     std::string m_target;
+    std::string m_sessionTarget;
     bool m_lastCloseWasAttempt = false;
     bool m_initialized = false;
     uint32_t m_playerId = 0;

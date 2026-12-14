@@ -1443,6 +1443,15 @@ namespace F4MP
                     if (!IsHost()) Network::SteamLink::SetGuestPresence("");
                 }
                 s_sentAppearance = false;  // send the appearance again after reconnecting
+                // The campaign rescue clock keeps its original deadline while the connection is down.
+                if (Downed::IsDown() && !Wars::Mode()) {
+                    static auto lastOfflineDown = steady_clock::time_point{};
+                    const auto now = steady_clock::now();
+                    if (now - lastOfflineDown >= milliseconds(100)) {
+                        lastOfflineDown = now;
+                        g_gateCoop.Queue([]() { Downed::TickOffline(); });
+                    }
+                }
             }
 
             std::this_thread::sleep_for(milliseconds(8));
@@ -3698,6 +3707,7 @@ namespace F4MP
         auto& net = Network::NetworkClient::GetInstance();
         if (!net.IsConnected()) { g_travelDone = false; return; }
         if (IsHost() || !g_travelOnJoin || g_travelDone || g_inIntro || Wars::Mode()) return;
+        if (Downed::IsDown()) { g_travelDone = true; return; }  // rejoining to be revived here
         auto remotes = net.GetRemotePlayers();
         auto host = remotes.find(Authority::HostId());
         if (host == remotes.end() || host->second.cellId == 0) return;   // where the host is isn't known yet
@@ -3787,21 +3797,27 @@ namespace F4MP
             ImGuiMCP::Text("Other players here: %d", (int)remotes.size());
             if (!IsHost() && !Wars::Mode()) {
                 // Teleport next to the host (campaign co-op only; hidden in Wasteland Wars).
-                if (ImGuiMCP::Button("Teleport to host")) GoToHost();
-                ImGuiMCP::SameLine();
+                if (!Downed::IsDown()) {
+                    if (ImGuiMCP::Button("Teleport to host")) GoToHost();
+                    ImGuiMCP::SameLine();
+                }
                 // Day here, night there: the host's time of day and weather right now.
                 if (ImGuiMCP::Button("Sync time with host"))
                     Notify(Coop::SyncTimeWithHost() ? "Coop Relay: time of day synced with the host"
                                                     : "Coop Relay: the host hasn't sent its time yet - try again in a moment");
                 ImGuiMCP::SameLine();
             }
-            if (ImGuiMCP::Button("Disconnect")) net.Disconnect();
+            if (ImGuiMCP::Button("Disconnect")) {
+                Downed::RequestLeave();
+                net.Disconnect();
+            }
             return;
         }
         if (net.IsConnecting()) {
             ImGuiMCP::Text("Connecting to %s...", net.GetTarget().c_str());
             if (ImGuiMCP::Button("Cancel")) {
                 g_retriesLeft = 0;
+                Downed::RequestLeave();
                 net.Disconnect();
             }
             return;

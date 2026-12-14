@@ -22,7 +22,10 @@ namespace F4MP::Downed
     void OnDowned(const Network::CoopDownedMsg& a_msg);
     void OnRevive(const Network::CoopReviveMsg& a_msg);
     void SetGoToHost(bool (*a_fn)(bool));   // main.cpp's Teleport to host
-    void Reset();                           // disconnected / a game loaded
+    void Reset();                           // game loaded / leave the session
+    void RequestLeave();                    // F1: explicit disconnect or cancel (render thread)
+    void OnDisconnected();                  // main thread: forget peers, keep an active campaign wait on a drop
+    void TickOffline();                     // main thread: finish only that wait while Coop::Tick is stopped
     void RenderMenu();                      // F1 menu: the same choices while down
     void Bridge(const std::string& a_what); // tests: f4mp:down (go down), f4mp:down revive
 }

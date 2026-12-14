@@ -37,6 +37,8 @@ namespace F4MP::Downed
 
         // Ours.
         std::atomic<bool> g_down{ false };
+        std::atomic<bool> g_leaveRequested{ false };
+        std::string g_downTarget;   // main thread: don't carry a rescue into a different server
         Clock::time_point g_downAt{}, g_lastSent{};
         std::atomic<int> g_choice{ static_cast<int>(Choice::None) };
         bool (*g_goToHost)(bool) = nullptr;
@@ -120,9 +122,10 @@ namespace F4MP::Downed
 
         void GoDown(RE::PlayerCharacter* a_pl)
         {
-            g_down = true;
             g_downAt = Clock::now();
+            g_downTarget = Network::NetworkClient::GetInstance().SessionTarget();
             g_choice = static_cast<int>(Choice::None);
+            g_down = true;
             SetCrawl(a_pl, true);
             if (a_pl->GetWeaponMagicDrawn()) a_pl->DrawWeaponMagicHands(false);
             SendState(true);
@@ -147,11 +150,15 @@ namespace F4MP::Downed
                 REX::INFO("[Down] Wars: gave up / nobody came - the Wars death runs");
                 return;
             }
-            if (a_how == Choice::Respawn && !IsHost() && g_goToHost) {
-                StandUp(0.5f);
-                Hud("Back on your feet - travelling to the host.");
-                if (!g_goToHost(false)) Hud("Couldn't reach the host right now: you got up where you fell.");
-                return;
+            if (a_how == Choice::Respawn) {
+                // A queued click can outlive the connection. GoToHost verifies the current host's position.
+                auto& net = Network::NetworkClient::GetInstance();
+                if (net.IsConnected() && net.SessionTarget() == g_downTarget && !IsHost() && g_goToHost && g_goToHost(false)) {
+                    StandUp(0.5f);
+                    Hud("Back on your feet - travelling to the host.");
+                    return;
+                }
+                if (SecondsLeft() > 0.0f) return;   // keep waiting; on timeout fall through to the last save
             }
             // The game's own death: the death screen, then the last save loads (the clamp lets KillImpl through).
             SetCrawl(pl, false);
@@ -181,8 +188,10 @@ namespace F4MP::Downed
                 if (Button("GIVE UP (RESPAWN)", ImVec2(210.0f, 0.0f))) g_choice = static_cast<int>(Choice::GiveUp);
             } else {
                 TextWrapped("A friend can revive you: they crouch beside you for 3 seconds.");
-                if (!IsHost()) {
-                    TextWrapped("Or get up next to the host. In %d s that happens by itself.", left);
+                if (!Network::NetworkClient::GetInstance().IsConnected()) {
+                    TextWrapped("Connection lost. Rejoin within %d s or your last save will load.", left);
+                } else if (!IsHost()) {
+                    TextWrapped("In %d s, respawn at the host if available or load your last save.", left);
                     if (Button("RESPAWN AT HOST", ImVec2(210.0f, 0.0f))) g_choice = static_cast<int>(Choice::Respawn);
                     SameLine();
                 } else {
@@ -207,7 +216,8 @@ namespace F4MP::Downed
     bool HoldsDeath()
     {
         if (Wars::Mode()) return false;   // Wars: WarsDeath holds every death itself
-        return Coop::GetSettings().downNotDead && AnyoneElse();
+        // Remote positions expire after 5 s of silence. Only entering a new wait needs a visible teammate.
+        return g_down || (Coop::GetSettings().downNotDead && AnyoneElse());
     }
 
     bool Revivable()
@@ -237,14 +247,27 @@ namespace F4MP::Downed
 
     void OnRevive(const Network::CoopReviveMsg& a_msg)
     {
-        if (a_msg.targetId != Network::NetworkClient::GetInstance().GetPlayerId() || !g_down) return;
+        auto& net = Network::NetworkClient::GetInstance();
+        if (!g_down || a_msg.targetId != net.GetPlayerId()) return;
+        if (!Wars::Mode() && (!net.IsConnected() || g_leaveRequested || net.SessionTarget() != g_downTarget || SecondsLeft() <= 0.0f)) return;
         if (Wars::Mode() && !Wars::Teams::Friendly(a_msg.senderId)) return;   // Wars: only your crew / faction
         StandUp(0.35f);
         Hud(std::format("{} got you back on your feet.", Name(a_msg.senderId)));
     }
 
+    void TickOffline()
+    {
+        // A queued task may run after a load, a manual leave, or a successful reconnect.
+        if (g_down && !Wars::Mode() && !Network::NetworkClient::GetInstance().IsConnected()) Tick();
+    }
+
     void Tick()
     {
+        auto& net = Network::NetworkClient::GetInstance();
+        if (!Wars::Mode() && (g_leaveRequested || (g_down && net.IsConnected() && net.SessionTarget() != g_downTarget))) {
+            Reset();
+            return;
+        }
         auto* pl = RE::PlayerCharacter::GetSingleton();
         if (!pl || !pl->parentCell) return;
         const auto now = Clock::now();
@@ -254,7 +277,14 @@ namespace F4MP::Downed
             const bool blow = Wars::Death::Pending() || g_test;
             if (blow && (g_test || HoldsDeath() || Revivable())) GoDown(pl);
         } else {
-            if (pl->IsDead(false)) { g_down = false; SetCrawl(pl, false); return; }   // the game killed us anyway
+            if (pl->IsDead(false)) {   // the game killed us anyway
+                if (!Wars::Mode()) Wars::Death::ClearPending();
+                g_down = false;
+                g_test = false;
+                SetCrawl(pl, false);
+                if (g_window) g_window->IsOpen = false;
+                return;
+            }
             if (pl->GetWeaponMagicDrawn()) pl->DrawWeaponMagicHands(false);           // no fighting while down
             if (now - g_lastSent > std::chrono::seconds(2)) SendState(true);
             const auto choice = static_cast<Choice>(g_choice.exchange(static_cast<int>(Choice::None)));
@@ -264,12 +294,13 @@ namespace F4MP::Downed
             } else if (choice == Choice::Respawn || choice == Choice::GiveUp) {
                 Resolve(choice);
                 return;
-            } else if (SecondsLeft() <= 0.0f) {
-                Resolve(Wars::Mode() ? Choice::GiveUp : (IsHost() ? Choice::GiveUp : Choice::Respawn));
+            }
+            if (SecondsLeft() <= 0.0f) {
+                Resolve(Wars::Mode() || !net.IsConnected() || IsHost() ? Choice::GiveUp : Choice::Respawn);
                 return;
             }
-            // Nobody left to play with (they disconnected): the old rules.
-            if (!g_test && !AnyoneElse()) { Resolve(Choice::GiveUp); return; }
+            // Campaign keeps the original deadline even if the last remote position expires.
+            if (Wars::Mode() && !g_test && !AnyoneElse()) { Resolve(Choice::GiveUp); return; }
         }
 
         // 2. Others who are down: crouch beside one for 3 s.
@@ -280,7 +311,6 @@ namespace F4MP::Downed
             others = g_others;
         }
         if (others.empty() || g_down) { g_reviving = 0; return; }
-        auto& net = Network::NetworkClient::GetInstance();
         const auto remotes = net.GetRemotePlayers();
         const auto me = pl->GetPosition();
         uint32_t nearId = 0;
@@ -317,6 +347,32 @@ namespace F4MP::Downed
         Hud(std::format("You revived {}.", Name(nearId)));
     }
 
+    static void ForgetPeers()
+    {
+        g_reviving = 0;
+        std::lock_guard l(g_othersLock);
+        g_others.clear();
+    }
+
+    void RequestLeave()
+    {
+        if (g_down && !Wars::Mode()) g_leaveRequested = true;
+    }
+
+    void OnDisconnected()
+    {
+        if (!g_down || Wars::Mode() || g_test || g_leaveRequested) {
+            Reset();
+            return;
+        }
+        ForgetPeers();
+        // Preserve the original start time and WAIT/GIVE UP. A stale respawn must not travel after rejoining.
+        int respawn = static_cast<int>(Choice::Respawn);
+        g_choice.compare_exchange_strong(respawn, static_cast<int>(Choice::None));
+        if (!Network::NetworkClient::GetInstance().IsConnected())
+            Hud(std::format("Connection lost. Rejoin within {} s or your last save will load.", static_cast<int>(SecondsLeft())));
+    }
+
     void Reset()
     {
         if (g_down) {
@@ -325,9 +381,11 @@ namespace F4MP::Downed
         }
         g_down = false;
         g_test = false;
-        g_reviving = 0;
-        std::lock_guard l(g_othersLock);
-        g_others.clear();
+        g_leaveRequested = false;
+        g_downTarget.clear();
+        g_choice = static_cast<int>(Choice::None);
+        if (!Wars::Mode()) Wars::Death::ClearPending();
+        ForgetPeers();
     }
 
     void Bridge(const std::string& a_what)
@@ -353,7 +411,7 @@ namespace F4MP::Downed
             if (Button("Give up (respawn, your gear stays in a bag)")) g_choice = static_cast<int>(Choice::GiveUp);
             return;
         }
-        if (!IsHost()) {
+        if (Network::NetworkClient::GetInstance().IsConnected() && !IsHost()) {
             if (Button("Respawn at host")) g_choice = static_cast<int>(Choice::Respawn);
             SameLine();
         }

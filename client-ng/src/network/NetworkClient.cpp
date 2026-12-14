@@ -103,6 +103,7 @@ bool NetworkClient::Connect(const std::string& address, uint16_t port) {
         {
             std::lock_guard<std::mutex> l(m_statusMutex);
             m_target = name + " (Steam)";
+            m_sessionTarget = "steam:" + std::to_string(host);
             m_lastError.clear();
         }
         REX::INFO("[Network] connecting to {} through Steam...", name);
@@ -129,6 +130,7 @@ bool NetworkClient::Connect(const std::string& address, uint16_t port) {
     {
         std::lock_guard<std::mutex> l(m_statusMutex);
         m_target = addrStr;
+        m_sessionTarget = addrStr;
         m_lastError.clear();
     }
     REX::INFO("[Network] connecting to {}...", addrStr);

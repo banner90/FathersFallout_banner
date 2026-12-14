@@ -10,12 +10,15 @@
 #include <cstdio>
 #include <cwchar>
 #include <atomic>
+#include <filesystem>
+#include <memory>
 
 namespace F4MP::CrashLog
 {
     namespace
     {
         wchar_t g_path[MAX_PATH]{};
+        char g_session[128]{};  // formatted once after Init, never call the logger or F4SE from Report
         LPTOP_LEVEL_EXCEPTION_FILTER g_previous = nullptr;
         std::atomic<bool> g_inside{ false };
         DWORD g_mainThread = 0;
@@ -77,6 +80,9 @@ namespace F4MP::CrashLog
                 "[CRASH] exception 0x%08lX at %s (thread %lu%s)\r\n",
                 t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, title, er->ExceptionCode, where, GetCurrentThreadId(),
                 GetCurrentThreadId() == g_mainThread ? ", main thread" : "");
+            Write(f, line);
+            std::snprintf(line, sizeof(line), "[CRASH] %s date=%04d-%02d-%02d (local)\r\n",
+                g_session, t.wYear, t.wMonth, t.wDay);
             Write(f, line);
             if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2) {
                 std::snprintf(line, sizeof(line), "[CRASH] %s address 0x%llX\r\n",
@@ -162,32 +168,82 @@ namespace F4MP::CrashLog
             }
             return EXCEPTION_CONTINUE_SEARCH;
         }
-    }
 
-    std::wstring LogPath()
-    {
-        PWSTR docs = nullptr;
-        std::wstring out;
-        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &docs)) && docs) {
-            out = std::wstring(docs) + L"\\My Games\\Fallout4\\F4SE\\FathersFallout.log";
-            CoTaskMemFree(docs);
+        namespace fs = std::filesystem;
+
+        // Check both histories before moving either one. A log viewer may still have
+        // a handle open without FILE_SHARE_DELETE. Never truncate that session.
+        bool CanRotate(const fs::path& path)
+        {
+            const DWORD attrs = GetFileAttributesW(path.c_str());
+            if (attrs == INVALID_FILE_ATTRIBUTES) return GetLastError() == ERROR_FILE_NOT_FOUND;
+            if (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+            const auto file = CreateFileW(path.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file == INVALID_HANDLE_VALUE) return false;
+            CloseHandle(file);
+            return true;
         }
-        return out;
+
+        bool Rotate(const fs::path& current, const fs::path& previous, const fs::path& older)
+        {
+            if (fs::exists(previous)) {
+                if (!MoveFileExW(previous.c_str(), older.c_str(), MOVEFILE_REPLACE_EXISTING)) return false;
+            } else if (fs::exists(older) && !DeleteFileW(older.c_str())) {
+                // A clean session has no crash file. Retire its expired predecessor too.
+                return false;
+            }
+            return !fs::exists(current) || MoveFileExW(current.c_str(), previous.c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
     }
 
-    void KeepPreviousLog()
+    bool KeepPreviousLog(std::string_view saveFolder) noexcept
     {
-        const auto log = LogPath();
-        if (log.empty()) return;
-        const auto previous = log.substr(0, log.size() - 4) + L"-previous.log";
-        MoveFileExW(log.c_str(), previous.c_str(), MOVEFILE_REPLACE_EXISTING);
+        g_path[0] = 0;
+        try {
+            // Match CommonLib's API::InitLog. Its global accessors are not populated yet.
+            if (saveFolder.empty() || saveFolder == "." || saveFolder == ".." ||
+                saveFolder.find_first_of("\\/:") != std::string_view::npos) return false;
+            PWSTR docs = nullptr;
+            const auto result = SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &docs);
+            std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> owner(docs, CoTaskMemFree);
+            if (FAILED(result) || !docs) return false;
+
+            const auto dir = fs::path(docs) / L"My Games" / saveFolder / L"F4SE";
+            const auto run = dir / L"Coop Relay.log";
+            const auto crash = dir / L"FathersFallout.log";
+            const auto prevRun = dir / L"Coop Relay-previous.log";
+            const auto prevCrash = dir / L"FathersFallout-previous.log";
+            const auto oldRun = dir / L"Coop Relay-previous-2.log";
+            const auto oldCrash = dir / L"FathersFallout-previous-2.log";
+            if (oldCrash.native().size() >= MAX_PATH) return false;
+            fs::create_directories(dir);
+            if (fs::exists(run) || fs::exists(crash)) {
+                for (const auto* path : { &run, &crash, &prevRun, &prevCrash, &oldRun, &oldCrash }) {
+                    if (!CanRotate(*path)) return false;
+                }
+                if (!Rotate(run, prevRun, oldRun) || !Rotate(crash, prevCrash, oldCrash)) return false;
+            }
+            std::wcscpy(g_path, crash.c_str());
+            return true;
+        } catch (...) {
+            // Directory lookup/rotation is optional. Never let a filesystem error abort plugin load.
+            return false;
+        }
     }
 
     void Install()
     {
+        if (!g_path[0]) return;
         g_mainThread = GetCurrentThreadId();
-        const auto log = LogPath();
-        if (!log.empty() && log.size() < MAX_PATH) std::wcscpy(g_path, log.c_str());
+        SYSTEMTIME t{};
+        GetLocalTime(&t);
+        const auto v = F4SE::GetPluginVersion();
+        std::snprintf(g_session, sizeof(g_session),
+            "session=%04d%02d%02d-%02d%02d%02d-%03d-%lu build=%d.%d.%d.%d",
+            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, GetCurrentProcessId(),
+            v.major(), v.minor(), v.patch(), v.build());
+        REX::INFO("[FathersFallout] {} (local start)", g_session);
         g_previous = SetUnhandledExceptionFilter(OnCrash);
         AddVectoredExceptionHandler(1, OnException);
         REX::INFO("[FathersFallout] crash logger installed{}", g_previous ? " (chained to an earlier crash handler)" : "");
@@ -216,6 +272,7 @@ namespace F4MP::CrashLog
 
     void Reassert()
     {
+        if (!g_path[0]) return;
         const auto current = SetUnhandledExceptionFilter(OnCrash);
         if (current == OnCrash) return;
         g_previous = current;   // whoever took over still runs after us

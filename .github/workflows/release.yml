@@ -52,6 +52,10 @@ jobs:
           persist-credentials: false
       - name: Check handoff, player bodies and quest polling
         run: python -B tests/check_npc_ai.py
+      - name: Check session log rotation and file locks
+        run: python -B tests/check_crash_logs.py
+      - name: Check campaign rescue and disconnection
+        run: python -B tests/check_downed.py
       - uses: xmake-io/github-action-setup-xmake@v1
         with:
           xmake-version: '3.1.3'
@@ -83,7 +87,10 @@ jobs:
 
   server:
     needs: plan
-    if: needs.plan.outputs.reuse == '' && github.ref != 'refs/heads/release/coop-relay-0.30.2'
+    if: >-
+      needs.plan.outputs.reuse == '' &&
+      github.ref != 'refs/heads/release/coop-relay-0.30.2' &&
+      github.ref != 'refs/heads/release/coop-relay-test-0.30.3'
     runs-on: windows-2022
     timeout-minutes: 65
     steps:

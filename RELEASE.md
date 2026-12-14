@@ -1,24 +1,29 @@
-# Coop Relay 0.30.2 Alpha
+# Coop Relay 0.30.3 Alpha
 
-Unofficial Windows x64 client update by banner90 for FathersFallout Update 30. The dedicated server and network protocol are unchanged. Keep your [0.30.1 server](https://github.com/banner90/FathersFallout_banner/releases/tag/v0.30.1-alpha).
-
-## Changes
-
-- NPCs keep their native movement and turning bindings when control changes. The client clears its speed override before returning control to local AI.
-- Combat target selection skips invalid players and avoids repeatedly requesting the same target while preserving native fights with companions.
-- Remote bodies spawn at a marker near the synchronized position. Once bound, the client waits up to 1.5 seconds for the first outfit before showing the body.
+Unofficial Windows x64 client update by banner90 for FathersFallout Update 30. Install the **0.30.3 client** on every player’s PC. Dedicated servers stay on [0.30.1 Alpha](https://github.com/banner90/FathersFallout_banner/releases/tag/v0.30.1-alpha). The protocol is unchanged. You can skip earlier client updates.
 
 ## Installation
 
-Close the game and back up your saves. Use the same client on every PC. Verify the ZIP against SHA256SUMS.txt, then replace only `Data/F4SE/Plugins/F4MPClient.dll` in an existing Update 30 installation. If your launcher copies the DLL from its `mod` folder, update that copy too. Keep your INI and existing dependencies. Check F1 for **Coop Relay 0.30.2 (modified)**.
+1. Close the game and back up your saves and current DLL.
+2. Download `CoopRelay-0.30.3-client-win64.zip` and verify it against `SHA256SUMS.txt`.
+3. In an existing Update 30 installation, replace `Data/F4SE/Plugins/F4MPClient.dll`. If the launcher updates the plugin on launch, also replace its `mod/F4MPClient.dll`. Keep your INI and other dependencies.
+4. Check F1 for **Coop Relay 0.30.3 (modified, test)**. This Alpha ships the tested DLL unchanged. If you already use that build, no replacement is needed.
+
+## Changes
+
+- A newly spawned teammate can reuse the FormID of a removed body. The client tracks the old reference by its weak handle.
+- In campaign co-op, losing teammate positions or the connection preserves the remaining time on an active 90-second rescue window. Use F1 to rejoin the same server manually. A guest can respawn at a reachable host. If the timer expires without a valid destination, the last save loads. Leaving manually or loading a save ends the wait.
+- The F4SE log folder keeps the current and two previous sessions. Match each Coop Relay log with any FathersFallout crash report by the session identifier. If a locked file prevents rotation, the current run skips file logging to preserve the previous records.
 
 ## Known issues
 
-Three-player testing still showed occasional spawn timeouts and cleanup of unclaimed bodies. NPC control may change repeatedly. A network interruption while downed can end the rescue wait early. After connectivity returns, use **F1 → Coop Relay → Play together → Join** to reconnect to a dedicated server. This build adds no automatic reconnection.
+Some mirrored settlers still fall and stand up repeatedly. Duplicate companions, occasional player model issues and NPC combat behavior remain under investigation. The logging changes help investigate crashes. The reported game crash remains unresolved.
 
-## Reproduce
+## Build and verification
 
-The tagged Windows workflow runs 77 offline checks with `python -B tests/check_npc_ai.py` and builds the client using MSVC and xmake 3.1.3 in releasedbg mode with recursive submodules. Debug symbols are kept separately in Actions for 30 days.
+[Windows build and regression tests](https://github.com/banner90/FathersFallout_banner/actions/runs/49271302831) passed on commit `71d39af`. The build used MSVC and xmake 3.1.3 in releasedbg mode. The release workflow verifies the original DLL before packaging. Debug symbols are stored separately in Actions for 30 days.
+
+DLL SHA-256 is `a3249cd3fb8e7171537ac08a546c3fdf77d393a894b6568dbd49d47638d9b5a8`.
 
 ## Credits
 

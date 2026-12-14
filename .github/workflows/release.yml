@@ -32,7 +32,7 @@ jobs:
           subject=$(git log -1 --format=%s)
           if [[ "$subject" =~ ^Repackage\ run\ ([0-9]+): ]]; then
             run=${BASH_REMATCH[1]}
-            git diff --quiet HEAD^ HEAD -- . ':(exclude).github/workflows/release.yml'
+            git diff --quiet HEAD^ HEAD -- . ':(exclude).github/workflows/release.yml' ':(exclude)README.md' ':(exclude)RELEASE.md'
             api="repos/$GITHUB_REPOSITORY/actions/runs/$run"
             test "$(gh api "$api" --jq .head_sha)" = "$(git rev-parse HEAD^)"
             test "$(gh api "$api" --jq .event)" = push
@@ -129,8 +129,8 @@ jobs:
     if: >-
       always() && !cancelled() && needs.plan.result == 'success' &&
       github.repository == 'banner90/FathersFallout_banner' &&
-      github.ref == 'refs/heads/release/coop-relay-0.30.2' &&
-      (needs.plan.outputs.reuse != '' || needs.client.result == 'success')
+      github.ref == 'refs/heads/release/coop-relay-0.30.3' &&
+      needs.plan.outputs.reuse == '49271302831'
     runs-on: windows-2022
     permissions:
       contents: write
@@ -149,9 +149,11 @@ jobs:
         run: |
           $dll = 'artifacts/client/F4MPClient.dll'
           if (!(Test-Path -LiteralPath $dll -PathType Leaf)) { throw "Missing client DLL" }
-          if (![Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Resolve-Path $dll).Path)).Contains('Coop Relay 0.30.2 (modified)')) { throw "Wrong client version" }
+          $expected = 'a3249cd3fb8e7171537ac08a546c3fdf77d393a894b6568dbd49d47638d9b5a8'
+          if ((Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash -ne $expected) { throw "Unexpected client binary" }
+          if (![Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Resolve-Path $dll).Path)).Contains('Coop Relay 0.30.3 (modified, test)')) { throw "Wrong client version" }
           Copy-Item LICENSE,NOTICE,LICENSES,RELEASE.md artifacts/client -Recurse
-          $zip = 'CoopRelay-0.30.2-client-win64.zip'
+          $zip = 'CoopRelay-0.30.3-client-win64.zip'
           Compress-Archive -Path 'artifacts/client/*' -DestinationPath $zip
           $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $zip" | Set-Content SHA256SUMS.txt -Encoding ascii
@@ -159,4 +161,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create v0.30.2-alpha CoopRelay-0.30.2-client-win64.zip SHA256SUMS.txt --target $env:GITHUB_SHA --prerelease --title "Coop Relay 0.30.2 Alpha" --notes-file RELEASE.md
+          gh release create v0.30.3-alpha CoopRelay-0.30.3-client-win64.zip SHA256SUMS.txt --target $env:GITHUB_SHA --prerelease --title "Coop Relay 0.30.3 Alpha" --notes-file RELEASE.md

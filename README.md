@@ -1,14 +1,8 @@
-# Coop Relay 0.30.3 test build
+# Coop Relay 0.30.3 Alpha
 
-Unofficial modified Windows x64 client by banner90. This branch builds the test DLL in GitHub Actions. The [0.30.2 release guide](RELEASE.md) still covers the last release. Keep the [0.30.1 server](https://github.com/banner90/FathersFallout_banner/releases/tag/v0.30.1-alpha). The network protocol is unchanged.
+Unofficial modified Windows x64 client by banner90. See the [release guide](RELEASE.md) for installation, checksums and known issues. Keep the [0.30.1 server](https://github.com/banner90/FathersFallout_banner/releases/tag/v0.30.1-alpha). The network protocol is unchanged.
 
-For a test session, close the game and back up your saves and current DLL. Use the same Actions `client` artifact on each PC. Replace `Data/F4SE/Plugins/F4MPClient.dll` and the launcher's source copy in `mod` if it updates the plugin on launch. Check for **Coop Relay 0.30.3 (modified, test)** in F1.
-
-- A new player body can reuse the FormID of a removed body. Test after saving and leaving power armor.
-- An active campaign rescue keeps the original 90-second deadline when positions expire or the connection drops. Rejoin the same server manually. A guest can respawn at a reachable host. If the deadline expires without a valid destination, the game loads the last save. Leaving manually or loading a save clears the wait.
-- The F4SE folder keeps the current session and two previous sessions. Match `Coop Relay` logs with any `FathersFallout` crash reports by `session=`. If a log is locked during rotation, this run skips file logging to protect the existing files.
-
-The reported game crash and duplicate settlers are still under investigation.
+This release uses the exact DLL from the 0.30.3 test run. F1 displays **Coop Relay 0.30.3 (modified, test)**.
 
 F4MP - Copyright (C) 2020 Alin Octavian, Benjamin Kyd. F4MP rework by Jous99.
 

@@ -64,10 +64,10 @@ namespace F4MP::Coop
     void OnDisconnected();  // forget all per-session state
     void OnGameLoaded();    // kPostLoadGame: hits sent before the load are dropped for a moment
 
-    // Mirror side of NPC sync: copy the owner's health/death onto a mirrored NPC and forward
+    // Mirror side of NPC sync: copy a living owner's NPC health onto its mirror and forward
     // any damage our player dealt to it to the owner. Called from NpcsSync.
     void ReleaseNpcMirror(uint32_t localFid);
-    void ApplyNpcVitals(RE::Actor* actor, uint32_t ownerId, uint32_t formId, float ownerHealth, bool ownerDead);
+    void ApplyNpcHealth(RE::Actor* actor, uint32_t ownerId, uint32_t formId, float ownerHealth);
 
     // A mirrored NPC's weapon was just swapped to its owner's (the model rebuilt holstered while the game
     // still counts it as drawn): true once, when it should be drawn again. Called from NpcsSync.

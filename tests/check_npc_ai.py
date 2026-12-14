@@ -113,7 +113,8 @@ NpcSlot g_npcSlots[3];
 }
 void FreeMarker(unsigned){}
 bool g_bodyTrace=false;
-std::unordered_map<unsigned,unsigned> g_bodies{{5,5},{7,7}},g_drivenOwner,g_npcAnim;
+std::unordered_map<unsigned,unsigned> g_bodies{{5,5},{7,7}},g_npcAnim;
+std::unordered_map<unsigned,RE::ObjectRefHandle> g_drivenRefs;
 std::unordered_map<unsigned,float> g_npcDamageMult;
 std::unordered_map<unsigned,steady_clock::time_point> g_drivenArmedAt;
 namespace Authority {
@@ -127,6 +128,7 @@ bool IOwn(RE::Actor* a){return IOwnArea(a);}
 }
 namespace Damage { void ReleaseNpcMirror(unsigned); }
 namespace Coop=Damage;
+namespace NpcLife {RE::Actor* paused=nullptr;void Release(unsigned){paused=nullptr;} bool Paused(RE::Actor* a){return a&&a==paused;}}
 namespace Network {struct NpcStateMsg { unsigned flags=0; }; constexpr unsigned kNpcCompanion=1;}
 ''' + block(main,'static bool PreferOtherNpcState(')+r'''
 ''' + '\n'.join(block(main,'static void '+fn+'(').replace('std::chrono::steady_clock::now()', 'aggroNow') if fn=='ShareAggro' else block(main,'static void '+fn+'(') for fn in ['ResumeFight','ReleaseDriven','ShareAggro']) + r'''
@@ -283,13 +285,18 @@ bool simulate(unsigned self, float bpos,float cpos){
 }
 bool restart(int age){
     command.clear();g_drivenArmedAt.clear();if(age>=0)g_drivenArmedAt[99]=steady_clock::now()-seconds(age);
-    g_npcDamageMult[99]=1;ReleaseDriven(99);return command.find(".startcombat ")!=std::string::npos;
+    g_drivenRefs[99]=n.GetHandle();g_npcDamageMult[99]=1;ReleaseDriven(99);g_drivenRefs.erase(99);return command.find(".startcombat ")!=std::string::npos;
 }
 int main(){
     setup(false);me=8;
     Damage::g_npcOwners[99]={5,99,Clock::now()};
-    g_drivenOwner[99]=5;
-    ReleaseDriven(99);g_drivenOwner.erase(99);
+    Actor retired{99,0};
+    g_drivenRefs[99]=retired.GetHandle();g_npcDamageMult[99]=77;
+    command.clear();ReleaseDriven(99);
+    check("reused NPC id: no AI command or damage restore on replacement",command.empty() && n.damage==0 && !g_npcDamageMult.contains(99));
+    Damage::g_npcOwners[99]={5,99,Clock::now()};
+    g_drivenRefs[99]=n.GetHandle();
+    ReleaseDriven(99);g_drivenRefs.erase(99);
     check("handoff: local authority clears stale mirror flag",IOwnArea(&n)&&!Damage::IsMirroredNpc(99));
     pl.hp=93;
     check("handoff: damage retained",Damage::filter(true,false)==BSEventNotifyControl::passed&&pl.hp==93);
@@ -301,6 +308,9 @@ int main(){
     check("blast bypasses local refund",Damage::filter(true,true)==BSEventNotifyControl::passed&&pl.hp==93);
     check("mirror hit filter still active at 1.9 s",Damage::stale(1900));
     check("mirror hit filter inactive at 2 s",!Damage::stale(2000));
+    NpcLife::paused=&n;
+    check("late attack from downed mirror filtered even without live hit route",Damage::filter(false,false)==BSEventNotifyControl::kContinue);
+    NpcLife::paused=nullptr;
     check("expired: damage retained",Damage::filter(true,false)==BSEventNotifyControl::passed&&pl.hp==93);
     check("expired: forwarding filter cleared",Damage::filter(false,false)==BSEventNotifyControl::passed);
     pl.hp=100;

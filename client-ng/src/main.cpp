@@ -11,6 +11,7 @@
 #include "network/SteamLink.h"
 #include "sync/WorldPause.h"
 #include "sync/CoopSync.h"
+#include "sync/NpcLife.h"
 #include "sync/FrameLimiter.h"
 #include "sync/CrashLog.h"
 #include "sync/BodyLights.h"
@@ -157,6 +158,7 @@ namespace F4MP
     static void MaybeTravelOnJoin();
     static void BroadcastNpcs();    // host: difundir NPCs cercanos
     static void NpcsSync();         // guest: drive local NPCs by FormID
+    static void ReleaseAllDriven();
     static bool TravelBusy();       // a guest's trip to the host isn't over (or a load just happened)
 
     // Reads the local player's appearance to send it to the server.
@@ -1439,7 +1441,10 @@ namespace F4MP
                 }
             } else {
                 if (s_sentAppearance) {  // just dropped: forget co-op session state
-                    F4SE::GetTaskInterface()->AddTask([]() { Coop::OnDisconnected(); });
+                    F4SE::GetTaskInterface()->AddTask([]() {
+                        ReleaseAllDriven();  // no further NPC ticks are scheduled while offline
+                        Coop::OnDisconnected();
+                    });
                     if (!IsHost()) Network::SteamLink::SetGuestPresence("");
                 }
                 s_sentAppearance = false;  // send the appearance again after reconnecting
@@ -1717,6 +1722,7 @@ namespace F4MP
     // through the normal "body is gone" path; these respawns don't count against the cap.
     static void RemoveBodiesFromWorld(const char* why)
     {
+        NpcLife::BeforeSave();  // release temporary NPC poses for normal saves and before fast travel
         for (auto& [pid, fid] : g_bodies) DespawnBody(fid);
         if (!g_bodies.empty())
             REX::INFO("[FathersFallout] {}: removed {} body(ies) so they are not stored in the save", why, g_bodies.size());
@@ -1767,7 +1773,7 @@ namespace F4MP
         {
             std::lock_guard l(g_fastTravelLock);
             if (g_travel.active) { g_travel.marker = *a_marker; g_travel.autoSave = a_allowAutoSave; return; }
-            if (!g_bodies.empty() && a_marker) {
+            if (a_marker && (!g_bodies.empty() || NpcLife::HasHeldPose())) {
                 g_travel = { true, false, *a_marker, a_allowAutoSave, {}, std::chrono::steady_clock::now() };
                 g_travelHoldUntil = g_travel.since + std::chrono::seconds(15);
                 return;
@@ -1904,7 +1910,7 @@ namespace F4MP
     // Host: enemies fighting one player turn on another player who is clearly closer, like they
     // would between the player and a companion. Without this, an ambush that started on the host
     // ignored the other players until they shot first. Once a second, a few switches at most.
-    static std::unordered_map<uint32_t, uint32_t> g_drivenOwner;   // NPCs mirrored here: local actor FormID -> owner
+    static std::unordered_map<uint32_t, RE::ObjectRefHandle> g_drivenRefs;  // never hand AI or damage settings to a reused ID
 
     static void ShareAggro()
     {
@@ -1958,7 +1964,7 @@ namespace F4MP
             auto npc = h.get();
             if (!npc || isPlayer.count(npc.get()) || npc->IsDead(false) || !npc->IsInCombat()) continue;
             const uint32_t nid = npc->GetFormID();
-            if (!Authority::IOwn(npc.get()) || g_drivenOwner.contains(nid)) continue;
+            if (!Authority::IOwn(npc.get()) || g_drivenRefs.contains(nid)) continue;
             auto tgt = npc->currentCombatTarget.get();
             // Leave native fights with companions and other NPCs alone.
             if (!tgt || !isPlayer.count(tgt.get())) continue;
@@ -2932,7 +2938,7 @@ namespace F4MP
     static std::unordered_map<uint32_t, float> g_npcDamageMult;   // local FormID -> original base value
 
     // Host: last broadcast position per NPC, to derive speed for client-side animation.
-    struct NpcSample { RE::NiPoint3 pos; std::chrono::steady_clock::time_point at; };
+    struct NpcSample { RE::NiPoint3 pos; std::chrono::steady_clock::time_point at; uint32_t life; };
     static std::unordered_map<uint32_t, NpcSample> g_npcSamples;
 
     // HOST: broadcasts the state of nearby placed NPCs, by FormID.
@@ -3007,14 +3013,19 @@ namespace F4MP
                 const float dx = p.x - sample.pos.x, dy = p.y - sample.pos.y;
                 msg.speed = std::sqrt(dx * dx + dy * dy) / dt;
             }
-            sample = { p, now };
+            const auto life = static_cast<uint32_t>(actor->lifeState);
+            const bool traceLife = life != sample.life;
+            sample = { p, now, life };
             msg.isMoving = msg.speed > 10.0f;
             msg.isSneaking = actor->IsSneaking();
-            msg.isDead = actor->IsDead(false);
             msg.flags = (actor->GetWeaponMagicDrawn() ? Network::kNpcWeaponDrawn : 0) |
                         (msg.speed > 260.0f ? Network::kNpcRunning : 0) |   // NPC runs are ~300-450, walks ~80-140
                         (companion ? Network::kNpcCompanion : 0);
             msg.health = Coop::GetHealth(actor);
+            const auto health = msg.health;
+            NpcLife::Encode(actor, msg);
+            if (traceLife && (g_bodyTrace || fid >= DynamicActors::kRuntimeIdStart))
+                REX::INFO("[NpcLife] source {:#x} life {} hp {:.1f} flags {:#x} dead {}", fid, life, health, msg.flags, msg.isDead);
             net.SendPacket(Network::MessageType::NpcState, &msg, sizeof(msg));
             count++;
         }
@@ -3064,10 +3075,20 @@ namespace F4MP
     {
         // Invalidate hit routing before any command can resume local AI.
         Coop::ReleaseNpcMirror(localFid);
+        NpcLife::Release(localFid);
         GraphOverride::SetMirror(localFid, false);
         GraphOverride::ClearMirrorSpeed(localFid);
         g_npcAnim.erase(localFid);
         FreeMarker(localFid);
+        auto tracked = g_drivenRefs.find(localFid);
+        auto* form = RE::TESForm::GetFormByID(localFid);
+        auto* original = form ? form->As<RE::Actor>() : nullptr;
+        if (!original || original->IsDeleted() || tracked == g_drivenRefs.end() ||
+            tracked->second.get().get() != original) {
+            g_drivenArmedAt.erase(localFid);
+            g_npcDamageMult.erase(localFid);
+            return;
+        }
         char cmd[48];
         snprintf(cmd, sizeof(cmd), "%X.evp", localFid);
         RE::Console::ExecuteCommand(cmd);
@@ -3077,12 +3098,12 @@ namespace F4MP
             g_drivenArmedAt.erase(it);
         }
         if (auto* f = RE::TESForm::GetFormByID(localFid); auto* a = f ? f->As<RE::Actor>() : nullptr) {
-            if (armed) ResumeFight(a);
+            if (armed && a == original) ResumeFight(a);
         }
         if (auto it = g_npcDamageMult.find(localFid); it != g_npcDamageMult.end()) {
             auto* f = RE::TESForm::GetFormByID(localFid);
             auto* a = f ? f->As<RE::Actor>() : nullptr;
-            if (auto* avs = RE::ActorValue::GetSingleton(); a && avs && avs->attackDamageMult)
+            if (auto* avs = RE::ActorValue::GetSingleton(); a == original && avs && avs->attackDamageMult)
                 a->SetBaseActorValue(*avs->attackDamageMult, it->second);
             g_npcDamageMult.erase(it);
         }
@@ -3124,7 +3145,7 @@ namespace F4MP
         char cmd[64];
         const bool wasDisabled = actor->IsDisabled();
         if (wasDisabled) actor->Enable(false);
-        const bool wasDead = actor->IsDead(false) && !s.isDead;
+        const bool wasDead = NpcLife::MayRevive(actor, s);
         if (wasDead) actor->Resurrect(false, true);
         std::snprintf(cmd, sizeof(cmd), "%X.moveto player", actor->GetFormID());
         RE::Console::ExecuteCommand(cmd);
@@ -3206,17 +3227,27 @@ namespace F4MP
         return it != npcs.end() && !(it->second.flags & Network::kNpcCompanion);
     }
 
+    static void ReleaseAllDriven()
+    {
+        g_drivenArmedAt.clear();  // leaving co-op must not initiate a new fight
+        for (auto& [fid, handle] : g_drivenRefs) ReleaseDriven(fid);
+        g_drivenRefs.clear();
+        g_npcSamples.clear();
+        GraphOverride::KeepMirrorSpeeds({});
+    }
+
     static void NpcsSync()
     {
         auto& net = Network::NetworkClient::GetInstance();
         if (!net.IsConnected() || Coop::IsLoadOrderMismatch()) {
-            for (auto& [fid, owner] : g_drivenOwner) ReleaseDriven(fid);
-            g_drivenOwner.clear();
-            GraphOverride::KeepMirrorSpeeds({});   // released ones checked against their actors even now
+            ReleaseAllDriven();
             return;
         }
 
         if (!TravelBusy()) HideNpcsTheHostLacks();
+        // Do not reapply temporary recovery flags between pre-travel cleanup and the autosave.
+        const auto tick = std::chrono::steady_clock::now();
+        const bool allowPose = tick >= g_travelHoldUntil && tick - g_travelGoneAt >= std::chrono::seconds(10);
         const uint32_t me = net.GetPlayerId();
         auto npcs = net.GetRemoteNpcs();
         std::unordered_set<uint32_t> seen;
@@ -3233,7 +3264,10 @@ namespace F4MP
             RE::Actor* actor = companion ? DynamicActors::Resolve(owner, fid) : DynamicActors::ResolveNpc(owner, fid);
             // The same NPC is OUR companion here (both players took Dogmeat): ours runs with us, theirs is a copy.
             if (actor && DynamicActors::IsOurCompanion(actor)) {
-                if (g_drivenOwner.erase(actor->GetFormID())) ReleaseDriven(actor->GetFormID());
+                if (auto tracked = g_drivenRefs.find(actor->GetFormID()); tracked != g_drivenRefs.end()) {
+                    ReleaseDriven(tracked->first);
+                    g_drivenRefs.erase(tracked);
+                }
                 continue;
             }
             if (actor && !actor->Get3D() && !companion && fid < DynamicActors::kRuntimeIdStart && owner == Authority::HostId() && !TravelBusy())
@@ -3260,69 +3294,40 @@ namespace F4MP
             if (!companion && fid < DynamicActors::kRuntimeIdStart &&
                 (seen.contains(local) || PreferOtherNpcState(actor, fid, owner, npcs))) continue;
             seen.insert(local);
-            if (!g_drivenOwner.contains(local)) {
-                actor->InitiateDoNothingPackage();
-                actor->StopCombat();
+            if (auto it = g_drivenRefs.find(local); it != g_drivenRefs.end() && it->second.get().get() != actor) {
+                ReleaseDriven(local);
+                g_drivenRefs.erase(it);
+            }
+            const bool first = !g_drivenRefs.contains(local);
+            if (first) {
+                auto handle = actor->GetHandle();
+                if (!handle || handle.get().get() != actor) continue;
+                g_drivenRefs.emplace(local, handle);
                 if (auto* avs = RE::ActorValue::GetSingleton(); avs && avs->attackDamageMult && !g_npcDamageMult.contains(local)) {
                     g_npcDamageMult[local] = actor->GetBaseActorValue(*avs->attackDamageMult);
                     actor->SetBaseActorValue(*avs->attackDamageMult, 0.0f);
                 }
-                GraphOverride::SetMirror(local, true);   // idles only as its owner's copy plays them
                 REX::INFO("[FathersFallout] NPC {:#x} mirrored from player {}", local, owner);
             }
-            g_drivenOwner[local] = owner;
-            // Its own AI must never fight: it went for a body or the player on sight (testing: a mirrored radroach
-            // bit a body nonstop; a copy shot the guest). The owner's attacks are replayed.
-            if (actor->IsInCombat()) {
+            // Resolve life before combat and locomotion. In particular, a recoverable
+            // bleedout can satisfy IsDead(false) without ever becoming a corpse.
+            const bool wasPaused = NpcLife::Paused(actor);
+            bool active = false;
+            if (g_mirrorOff & 1) {
+                NpcLife::Release(local);
+                active = !s.isDead && !actor->IsDead(false);
+            } else {
+                active = NpcLife::Update(actor, owner, fid, s, allowPose);
+            }
+            GraphOverride::SetMirror(local, !(g_mirrorOff & 4));
+            if (!active) {
+                g_drivenArmedAt.erase(local);
+                if (g_npcAnim.erase(local)) FreeMarker(local);
+                continue;
+            }
+            if (first || wasPaused || actor->IsInCombat()) {
                 actor->StopCombat();
                 actor->InitiateDoNothingPackage();
-                static int s_calmed = 0;
-                if (s_calmed++ < 20) REX::INFO("[FathersFallout] mirrored NPC {:#x} went into combat on its own: stopped", local);
-            }
-
-            // Dead here but alive in its owner's game (the museum raiders were long dead in
-            // the guest's save, yet the host's shot at him while she saw corpses). Not right away: our
-            // own killing blow is on its way to the owner and its death comes back a moment later.
-            {
-                static std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> s_deadSince, s_revived;
-                const auto now = std::chrono::steady_clock::now();
-                if (actor->IsDead(false) && !s.isDead && s.health > 0.0f) {
-                    auto [d, fresh] = s_deadSince.try_emplace(local, now);
-                    if (!fresh && now - d->second > std::chrono::seconds(3) && now - s_revived[local] > std::chrono::seconds(15)) {
-                        s_revived[local] = now;
-                        s_deadSince.erase(local);
-                        actor->Resurrect(false, true);
-                        actor->InitiateDoNothingPackage();   // a mirror: its owner's game runs it
-                        REX::INFO("[World] NPC {:#x} is alive in player {}'s game: revived here", local, owner);
-                    }
-                } else {
-                    s_deadSince.erase(local);
-                }
-            }
-            if (!(g_mirrorOff & 1)) Coop::ApplyNpcVitals(actor, owner, fid, s.health, s.isDead);
-            GraphOverride::SetMirror(local, !(g_mirrorOff & 4));
-            static std::unordered_map<uint32_t, std::pair<std::chrono::steady_clock::time_point, int>> s_corpse;
-            if (!s.isDead && !actor->IsDead(false)) s_corpse.erase(local);   // alive (again): a later death starts over
-            if (s.isDead || actor->IsDead(false)) {   // corpses ragdoll locally...
-                // ...so each game's body fell somewhere else (down a slope, into the next room): the one you loot
-                // wasn't where the other player saw it. Once both have lain still a few seconds, ours goes to the
-                // owner's spot (twice at most: a corpse that can't rest there isn't pushed around).
-                const auto now = std::chrono::steady_clock::now();
-                if (s_corpse.size() > 512) s_corpse.clear();
-                auto [c, fresh] = s_corpse.try_emplace(local, now, 0);
-                if (!fresh && s.isDead && actor->IsDead(false) && c->second.second < 2 && s.speed < 5.0f &&
-                    now - c->second.first > std::chrono::seconds(5)) {
-                    const auto p = actor->GetPosition();
-                    const float dx = s.x - p.x, dy = s.y - p.y, dz = s.z - p.z;
-                    c->second.first = now;
-                    if (dx * dx + dy * dy + dz * dz > 200.0f * 200.0f) {
-                        ++c->second.second;
-                        actor->SetPosition(RE::NiPoint3{ s.x, s.y, s.z + 30.0f }, true);
-                        REX::INFO("[World] NPC {:#x}'s corpse lay {:.0f} u from where player {} sees it: moved there", local,
-                            std::sqrt(dx * dx + dy * dy + dz * dz), owner);
-                    }
-                }
-                continue;
             }
             if (Activity::MirrorSeated(local)) continue;      // on its owner's seat: the furniture places and animates it
 
@@ -3534,8 +3539,8 @@ namespace F4MP
 
         GraphOverride::KeepMirrorSpeeds(mirroredNow);
         // No longer mirrored (owner stopped sending it, or the area is ours now): free its AI.
-        for (auto it = g_drivenOwner.begin(); it != g_drivenOwner.end();) {
-            if (!seen.contains(it->first)) { ReleaseDriven(it->first); it = g_drivenOwner.erase(it); }
+        for (auto it = g_drivenRefs.begin(); it != g_drivenRefs.end();) {
+            if (!seen.contains(it->first)) { ReleaseDriven(it->first); it = g_drivenRefs.erase(it); }
             else ++it;
         }
     }
@@ -3967,7 +3972,7 @@ namespace F4MP
     static void __stdcall RenderMenu()
     {
         auto& net = Network::NetworkClient::GetInstance();
-        ImGuiMCP::TextDisabled("Coop Relay 0.30.3 (modified, test)");
+        ImGuiMCP::TextDisabled("Coop Relay 0.30.4 (modified, test)");
         ImGuiMCP::TextDisabled("FathersFallout - Copyright (C) 2026 FatherLamb");
         ImGuiMCP::TextDisabled("F4MP - Copyright (C) 2020 Alin Octavian, Benjamin Kyd. Rework by Jous99.");
         Downed::RenderMenu();
@@ -4214,6 +4219,7 @@ namespace F4MP
             F4MP::CrashLog::NoteGameLoaded();
             F4MP::Appearance::MarkLookDirty();   // another character may be loaded
             F4MP::Workshop::OnGameLoaded();
+            g_npcSamples.clear();
             F4MP::Coop::OnGameLoaded();
             // A campaign save in Wars mode, or a Wars save in the campaign: left alone, not connected.
             if (F4MP::Wars::OnGameLoaded()) {
@@ -4274,7 +4280,7 @@ F4SE_PLUGIN_LOAD(const F4SE::LoadInterface* a_f4se)
 {
     const bool logReady = F4MP::CrashLog::KeepPreviousLog(a_f4se->GetSaveFolderName());
     F4SE::Init(a_f4se, { .log = logReady, .trampoline = true, .trampolineSize = 2048 });
-    REX::INFO("Coop Relay 0.30.3 (modified, test)");
+    REX::INFO("Coop Relay 0.30.4 (modified, test)");
     REX::INFO("FathersFallout - Copyright (C) 2026 FatherLamb");
     REX::INFO("F4MP - Copyright (C) 2020 Alin Octavian, Benjamin Kyd. Rework by Jous99. (GPL v3 + NOTICE)");
     REX::INFO("[FathersFallout] plugin loaded (CommonLibF4)");

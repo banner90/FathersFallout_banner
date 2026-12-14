@@ -1,8 +1,12 @@
-# Coop Relay 0.30.3 Alpha
+# Coop Relay 0.30.4 test branch
 
-Unofficial modified Windows x64 client by banner90. See the [release guide](RELEASE.md) for installation, checksums and known issues. Keep the [0.30.1 server](https://github.com/banner90/FathersFallout_banner/releases/tag/v0.30.1-alpha). The network protocol is unchanged.
+Unofficial modified Windows x64 client by banner90. For the published 0.30.3 Alpha, see the [release guide](RELEASE.md). This branch is for testing repeated falls and recovery of mirrored settlers.
 
-This release uses the exact DLL from the 0.30.3 test run. F1 displays **Coop Relay 0.30.3 (modified, test)**.
+Use the same test client on every participating PC with the [0.30.1 dedicated server](https://github.com/banner90/FathersFallout_banner/releases/tag/v0.30.1-alpha). Back up saves before testing. The NPC state packet is still 36 bytes. Only updated clients can distinguish temporary incapacitation from death reliably in these messages.
+
+- Check F1 for **Coop Relay 0.30.4 (modified, test)**. Compare `[NpcLife]` entries in the two clients’ logs using the source reference and player ID. Local FormIDs may change on reconnect.
+- Test down, recovery, death, save/load and ownership changes. On a protected remote copy, a reported death may be displayed as a stable downed pose. This preserves protection and may leave the copy without corpse interaction.
+- The offline tests simulate engine calls. In-game animation, recovery and looting still need multiplayer verification.
 
 F4MP - Copyright (C) 2020 Alin Octavian, Benjamin Kyd. F4MP rework by Jous99.
 

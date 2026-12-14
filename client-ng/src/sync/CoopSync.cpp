@@ -10,6 +10,7 @@
 #include "sync/WarsVoice.h"
 #include "sync/WarsSquads.h"
 #include "sync/CoopSync.h"
+#include "sync/NpcLife.h"
 #include "sync/GraphOverride.h"
 #include "sync/PlayerEvents.h"
 #include "network/NetworkClient.h"
@@ -530,12 +531,10 @@ namespace F4MP::Coop
 
         // ---------- combat ----------
 
-        // Client: the health we last forced onto each driven NPC.
-        std::unordered_map<uint32_t, float> g_npcAppliedHealth;
         // Client: driven NPC (local FormID) -> its owner and its FormID in the owner's game.
         struct NpcOwner { uint32_t ownerId; uint32_t formId; Clock::time_point at; };
         std::unordered_map<uint32_t, NpcOwner> g_npcOwners;
-        // When our side last hit each copy (local FormID): its death here is ours to report (burning, see ApplyNpcVitals).
+        // When our side last hit each copy (local FormID): its death here is ours to report (burning, see ApplyNpcHealth).
         std::unordered_map<uint32_t, Clock::time_point> g_ourHitAt;
         std::unordered_map<uint32_t, std::pair<Clock::time_point, int>> g_deathReported;   // local FormID -> last report, count
         // Keeps bodies alive and full: their player's health lives in their own game. The damage
@@ -1612,7 +1611,7 @@ namespace F4MP::Coop
             char name[sizeof(m.name) + 1]{};
             std::memcpy(name, m.name, sizeof(m.name));
             RE::Actor* npc = DynamicActors::ResolveNpc(m.senderId, m.npcFormId);
-            if (!npc || !npc->Get3D() || npc->IsDead(false) || Authority::IOwn(npc)) return;
+            if (!npc || !npc->Get3D() || npc->IsDead(false) || Authority::IOwn(npc) || NpcLife::Paused(npc)) return;
             // Ignore a delayed animation only when both the area election and
             // the currently mirrored state agree on a different sender.
             if (npc->GetFormID() < DynamicActors::kRuntimeIdStart) {
@@ -2172,7 +2171,7 @@ namespace F4MP::Coop
                 auto* base = target->GetObjectReference();
                 const bool isContainer = base && base->GetFormType() == RE::ENUM_FORM_ID::kCONT;
                 auto* actor = target->As<RE::Actor>();
-                const bool isCorpse = actor && actor->IsDead(false);
+                const bool isCorpse = actor && static_cast<RE::ACTOR_LIFE_STATE>(actor->lifeState) == RE::ACTOR_LIFE_STATE::kDead;
                 if (!isContainer && !isCorpse) return RE::BSEventNotifyControl::kContinue;
                 // What's already inside isn't what we'll put in (ReadMovedStackMods).
                 if (auto* inv = target->inventoryList)
@@ -2229,7 +2228,10 @@ namespace F4MP::Coop
         bool IsMirroredNpc(uint32_t fid)
         {
             auto o = g_npcOwners.find(fid);
-            return o != g_npcOwners.end() && Clock::now() - o->second.at < std::chrono::seconds(2);
+            if (o != g_npcOwners.end() && Clock::now() - o->second.at < std::chrono::seconds(2)) return true;
+            // Paused mirrors have no incoming hit route. Their late outgoing
+            // attacks must still be filtered until the mirror is released.
+            return NpcLife::Paused(LookupForm<RE::Actor>(fid));
         }
 
         bool IsOurSide(RE::TESObjectREFR* cause)
@@ -2239,8 +2241,7 @@ namespace F4MP::Coop
             if (fid == kPlayerRefId) return true;
             auto* a = cause->As<RE::Actor>();
             if (!a || GetPlayerIdForBody(fid)) return false;
-            if (auto o = g_npcOwners.find(fid); o != g_npcOwners.end() && Clock::now() - o->second.at < std::chrono::seconds(2))
-                return false;   // a copy of someone else's companion: theirs counts in their game
+            if (IsMirroredNpc(fid)) return false;   // a copy of someone else's companion: theirs counts in their game
             static auto* s_companions = LookupForm<RE::TESFaction>(0x00023C01);   // CurrentCompanionFaction
             return s_companions && a->IsInFaction(s_companions);
         }
@@ -2971,6 +2972,11 @@ namespace F4MP::Coop
 
     void OnGameLoaded()
     {
+        NpcLife::Clear(true);
+        DynamicActors::OnGameLoaded();
+        g_npcOwners.clear();
+        g_ourHitAt.clear();
+        g_deathReported.clear();
         Downed::Reset();   // a down state never carries into another save
         g_loadedAtMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
     }
@@ -2994,12 +3000,12 @@ namespace F4MP::Coop
         g_npcRedrawAt.clear();
         g_reportedStacks.clear();
         g_animRetry.clear();
+        NpcLife::Clear(false);
         GraphOverride::ClearMirrors();
         DynamicActors::Reset();
         Workshop::Reset();
         Activity::Reset();
         Authority::Reset();
-        g_npcAppliedHealth.clear();
         g_npcOwners.clear();
         g_ourHitAt.clear();
         g_deathReported.clear();
@@ -3098,7 +3104,7 @@ namespace F4MP::Coop
         g_deathReported.erase(localFid);
     }
 
-    void ApplyNpcVitals(RE::Actor* actor, uint32_t ownerId, uint32_t formId, float hostHealth, bool hostDead)
+    void ApplyNpcHealth(RE::Actor* actor, uint32_t ownerId, uint32_t formId, float hostHealth)
     {
         auto* hp = HealthAV();
         if (!actor || !hp) return;
@@ -3107,22 +3113,7 @@ namespace F4MP::Coop
 
         g_npcOwners[local] = { ownerId, formId, Clock::now() };   // our hits on it go to the owner (HitSink)
 
-        if (hostDead) {
-            if (!actor->IsDead(false)) {
-                // Killed in its chair on the owner's side: the copy here
-                // stayed alive by the chair. Up first, then killed; said once per NPC whether it took.
-                const bool seated = Activity::SeatOf(actor) != nullptr;
-                if (seated) Activity::Unseat(actor);
-                actor->KillImpl(nullptr, 0.0f, true, false);
-                static std::unordered_set<uint32_t> s_told;
-                if (s_told.size() < 200 && s_told.insert(local).second)
-                    REX::INFO("[Coop] NPC {:#x} died in player {}'s game: killed here (was seated {}) -> dead {}", local, ownerId, seated,
-                        actor->IsDead(false));
-            }
-            g_npcAppliedHealth.erase(local);
-            return;
-        }
-        if (actor->IsDead(false)) {
+        if (static_cast<RE::ACTOR_LIFE_STATE>(actor->lifeState) == RE::ACTOR_LIFE_STATE::kDead) {
             // Dead here, alive in its owner's game. Hits are forwarded one by one, but burning, poison and bleeding
             // aren't hits: a copy our flamer set on fire burned to death here while the real one took only the
             // flame's hits (dead on one screen, still alive and down on the other). If
@@ -3147,6 +3138,5 @@ namespace F4MP::Coop
 
         if (std::fabs(cur - hostHealth) > 0.5f)
             actor->ModActorValue(RE::ACTOR_VALUE_MODIFIER::kDamage, *hp, hostHealth - cur);
-        g_npcAppliedHealth[local] = hostHealth;
     }
 }

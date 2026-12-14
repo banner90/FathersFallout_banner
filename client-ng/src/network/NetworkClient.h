@@ -176,6 +176,9 @@ struct ChatMessageMsg {
 // An NPC's state as the HOST broadcasts it. Placed NPCs have the same FormID on every machine
 // (translated for other mod lists); the guest finds its own NPC by it and drives it to this state.
 constexpr uint8_t kNpcWeaponDrawn = 1, kNpcRunning = 2, kNpcCompanion = 4;   // companion: its player's, wherever it is
+// Optional life-state information in the original flags byte. Older senders set neither bit.
+// A transition (e.g. dying) must not be processed as a confirmed death or recovery.
+constexpr uint8_t kNpcDown = 8, kNpcLifeKnown = 16, kNpcLifePending = 32;
 struct NpcStateMsg {
     uint32_t formId;     // the NPC's FormID (same NPC on every machine)
     float x, y, z;
@@ -184,7 +187,7 @@ struct NpcStateMsg {
     bool isMoving;
     bool isSneaking;
     bool isDead;         // dead on the owner's side
-    uint8_t flags;       // kNpcWeaponDrawn | kNpcRunning (was padding: same size as before)
+    uint8_t flags;       // movement, companion and optional life-state flags
     float health;        // current Health actor value on the owner
     uint32_t ownerId;    // player whose game runs this NPC (sync/Authority)
 };

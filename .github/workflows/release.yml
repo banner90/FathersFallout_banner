@@ -52,6 +52,12 @@ jobs:
           persist-credentials: false
       - name: Check handoff, player bodies and quest polling
         run: python -B tests/check_npc_ai.py
+      - name: Check NPC state relay compatibility
+        run: python -B tests/check_npc_wire.py
+      - name: Check dynamic NPC reference identity
+        run: python -B tests/check_dynamic_actors.py
+      - name: Check NPC down, recovery and death handling
+        run: python -B tests/check_npc_life.py
       - name: Check session log rotation and file locks
         run: python -B tests/check_crash_logs.py
       - name: Check campaign rescue and disconnection
@@ -90,7 +96,8 @@ jobs:
     if: >-
       needs.plan.outputs.reuse == '' &&
       github.ref != 'refs/heads/release/coop-relay-0.30.2' &&
-      github.ref != 'refs/heads/release/coop-relay-test-0.30.3'
+      github.ref != 'refs/heads/release/coop-relay-test-0.30.3' &&
+      github.ref != 'refs/heads/release/coop-relay-test-0.30.4'
     runs-on: windows-2022
     timeout-minutes: 65
     steps:

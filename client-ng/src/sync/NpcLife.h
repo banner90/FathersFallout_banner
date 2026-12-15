@@ -16,6 +16,10 @@ namespace F4MP::NpcLife
     bool Update(RE::Actor* actor, uint32_t owner, uint32_t source, const Network::NpcStateMsg& state, bool allowPose = true);
     bool Paused(RE::Actor* actor);
     void Release(uint32_t local);
+    // A missing state packet ends ordinary AI and hit routing immediately. Only
+    // a pose we applied to a confirmed dead remote copy can outlive that handoff.
+    bool HoldForGap(RE::Actor* actor);
+    void PruneGaps(bool allowPose);
     bool HasHeldPose();
     void BeforeSave();
     void Clear(bool afterLoad);

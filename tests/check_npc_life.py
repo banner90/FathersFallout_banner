@@ -15,6 +15,14 @@ assert 'NpcLife::Release(localFid)' in main and 'NpcLife::BeforeSave()' in main
 assert 'NpcLife::Clear(true)' in coop and 'NpcLife::Clear(false)' in coop
 assert main.index('ReleaseAllDriven();',main.index('if (s_sentAppearance)')) < main.index('Coop::OnDisconnected();')
 assert 'NpcLife::Paused(npc)' in coop and 'if (hostDead)' not in coop
+# Include the real expiration check and end-of-frame ownership sweep. The
+# fixture supplies actors, spawn identity and the engine side of ReleaseDriven.
+network = (src / "network/NetworkClient.cpp").read_text(encoding="utf-8")
+expiry = network[network.index("std::unordered_map<uint64_t, NpcStateMsg> NetworkClient::GetRemoteNpcs()"):
+                 network.index("std::vector<CoopInboxItem> NetworkClient::DrainCoopInbox()")]
+sweep = main[main.index("for (auto it = g_drivenRefs.begin();", main.index("static void NpcsSync()\n")):
+             main.index("static void SpawnDummy()\n")]
+assert "NpcLife::PruneGaps(allowGap);" in main and "NpcLife::Clear(false);" in main
 cpp = r"""
 #include <cassert>
 #include <cstdio>
@@ -22,6 +30,8 @@ cpp = r"""
 #include <cstdint>
 #include <cmath>
 #include <unordered_map>
+#include <unordered_set>
+#include <mutex>
 #include <cstdlib>
 using namespace std::chrono_literals;
 struct FakeClock {
@@ -108,9 +118,15 @@ float GetHealth(RE::Actor* a){return a->hp;}
 namespace DynamicActors {
 constexpr unsigned kRuntimeIdStart=0xff000000;
 RE::Actor* selected{};
+std::unordered_map<unsigned,RE::Actor*> copies;
 bool OwnerOf(unsigned id,unsigned& owner,unsigned& src){
-    if(!selected||!selected->copy||selected->id!=id)return false;
-    owner=selected->owner;src=selected->source;return true;
+    auto* a=copies.contains(id)?copies.at(id):selected;
+    if(!a||!a->copy||a->id!=id)return false;
+    owner=a->owner;src=a->source;return true;
+}
+RE::Actor* Resolve(unsigned owner,unsigned source){
+    for(auto& [_,a]:copies)if(a->owner==owner&&a->source==source)return a;
+    return selected&&selected->owner==owner&&selected->source==source?selected:nullptr;
 }
 bool IsOurCompanion(RE::Actor* a){return a->companion;}
 }
@@ -141,7 +157,110 @@ bool tick(Actor& a,NpcStateMsg msg){
     now+=33ms;
     return Update(&a,a.owner,a.source,msg);
 }
+struct NetworkClient {
+    std::mutex m_remoteMutex;
+    std::unordered_map<uint64_t, NpcStateMsg> m_remoteNpcs;
+    std::unordered_map<uint64_t, FakeClock::time_point> m_npcLastSeen;
+    std::unordered_map<uint64_t, NpcStateMsg> GetRemoteNpcs();
+};
+""" + expiry.replace("std::chrono::steady_clock::now()", "FakeClock::now()") + r"""
+std::unordered_map<uint32_t,RE::ObjectRefHandle> g_drivenRefs;
+void ReleaseDriven(uint32_t id, bool keepPose){if(!keepPose)Release(id);}
+void finishFrame(const std::unordered_map<uint64_t,NpcStateMsg>& npcs,bool allowGap=true){
+    std::unordered_set<uint32_t> seen;
+""" + sweep + r"""
+void testStateGap(){
+    // Dec 15, p45. Replay the three reported deaths with one shared interruption.
+    NetworkClient net;
+    Actor a[3];
+    unsigned ids[]={0xff0033f1,0xff004c19,0xff002f20};
+    unsigned refs[]={0xff003da2,0xff005553,0xff005242};
+    auto dead=report(L::kDead,-20);dead.flags=kNpcLifeKnown;
+    for(unsigned i=0;i<3;i++){
+        auto& x=a[i];x.id=ids[i];x.source=refs[i];x.owner=45;
+        DynamicActors::copies[x.id]=&x;
+        g_drivenRefs[x.id]=x.GetHandle();
+        auto key=(uint64_t(x.owner)<<32)|x.source;
+        net.m_npcLastSeen[key]=now;net.m_remoteNpcs[key]=dead;
+        for(int repeat=0;repeat<20;repeat++)assert(!Update(&x,x.owner,x.source,dead));
+    }
+    now+=3s;assert(net.GetRemoteNpcs().size()==3);
+    now+=1ms;auto missing=net.GetRemoteNpcs();assert(missing.empty());
+    finishFrame(missing);
+    assert(g_drivenRefs.empty());
+    now+=5s;PruneGaps(true);
+    for(auto& x:a){
+        assert(Paused(&x)&&x.lifeState==L::kEssentialDown&&x.down==1&&!x.up);
+        assert(!Update(&x,x.owner,x.source,dead));
+        assert(x.down==1&&!x.up&&!x.kills&&!x.raises);
+    }
+    now+=16s;PruneGaps(true); // a resumed stream no longer has a grace deadline
+    for(auto& x:a){assert(Paused(&x)&&x.down==1&&!x.up);Release(x.id);}
+    DynamicActors::copies.clear();
+    for(int mode=0;mode<10;mode++){
+        Actor x;x.combat=true;
+        assert(!tick(x,dead)&&HoldForGap(&x));
+        if(mode==0){now+=14999ms;PruneGaps(true);assert(Paused(&x));now+=1ms;PruneGaps(true);}
+        if(mode==1){x.copy=false;PruneGaps(true);}
+        if(mode==2){x.owner++;PruneGaps(true);}
+        if(mode==3){x.source++;PruneGaps(true);}
+        if(mode==4)PruneGaps(false); // travel
+        if(mode==5)BeforeSave();
+        if(mode==6)Clear(false); // disconnect
+        if(mode==7){assert(tick(x,report(L::kAlive,50)));assert(x.hp==50);Release(x.id);}
+        if(mode==8){Actor replacement;assert(tick(replacement,report(L::kAlive,50)));
+            assert(!replacement.up&&!replacement.down&&!replacement.kills);Release(x.id);}
+        if(mode==9){x.companion=true;PruneGaps(true);}
+        assert(x.up==1&&!x.kills&&!x.raises&&!x.boolFlags.value&&!Paused(&x)&&mirrors.empty());
+    }
+    {
+        Actor x;assert(!tick(x,dead)&&HoldForGap(&x));
+        Clear(true);assert(!x.up&&mirrors.empty()); // no writes to pre-load handles
+    }
+    {
+        Actor x;assert(!tick(x,dead)&&HoldForGap(&x));
+        x.deleted=true;PruneGaps(true);assert(!x.up&&mirrors.empty());
+    }
+    {
+        Actor x;assert(!tick(x,dead));g_drivenRefs[x.id]=x.GetHandle();
+        // State was present but skipped for other reasons: not a network gap.
+        finishFrame({{(uint64_t(x.owner)<<32)|x.source,dead}});
+        assert(x.up==1&&mirrors.empty());
+    }
+    {
+        Actor x,replacement;assert(!tick(x,dead)&&HoldForGap(&x));
+        DynamicActors::copies[x.id]=&replacement; // same IDs and original handle still resolves
+        PruneGaps(true);assert(mirrors.empty()&&!replacement.up&&!replacement.down&&!replacement.boolFlags.value);
+        DynamicActors::copies.clear();
+    }
+    for(int mode=0;mode<4;mode++){
+        Actor x;assert(!tick(x,dead)&&HoldForGap(&x));
+        if(mode==0)x.loaded=false;
+        if(mode==1)x.disabled=true;
+        if(mode==2)x.lifeState=L::kDead;
+        if(mode==3)x.lifeState=L::kBleedout;
+        x.hp=-20;PruneGaps(true);
+        assert(mirrors.empty()&&!x.up&&!x.raises&&!x.boolFlags.value&&x.hp==-20);
+    }
+    {
+        Actor x;assert(!tick(x,dead)&&HoldForGap(&x));
+        assert(!tick(x,report(L::kEssentialDown))&&!HoldForGap(&x));
+        assert(tick(x,report(L::kAlive,65))&&x.hp==65&&!x.kills&&!x.boolFlags.value);
+        Release(x.id);
+    }
+    for(int mode=0;mode<5;mode++){
+        Actor x;auto msg=dead;
+        if(mode==0)msg.flags=0; // legacy death
+        if(mode==1)msg=report(L::kBleedout);
+        if(mode==2)x.lifeState=L::kEssentialDown; // naturally down
+        if(mode==3)x.source=0x79305; // companion
+        if(mode==4)x.guarded=false;
+        assert(!tick(x,msg)&&!HoldForGap(&x));Release(x.id);
+    }
+    DynamicActors::selected=nullptr;
+}
 int main(){
+    testStateGap();
     assert(!Paused(nullptr));
     auto up=report(L::kAlive,50),dead=report(L::kDead),down=report(L::kEssentialDown),bleed=report(L::kBleedout);
     assert(!down.isDead && (down.flags&kNpcDown) && down.health>0);
@@ -215,7 +334,7 @@ int main(){
         assert(!a.up&&!a.boolFlags.value);Clear(true);assert(!Paused(&a));
     }
     assert(mirrors.empty());
-    std::puts("PASS: 6 resident mappings, down/recover, pending, death, old sender, retries, save, handoff, ID reuse");
+    std::puts("PASS: state expiry, pose grace, 6 resident mappings, down/recover, pending, death, old sender, retries, save, handoff, ID reuse");
 }
 """
 run_check(cpp, "life-check-")

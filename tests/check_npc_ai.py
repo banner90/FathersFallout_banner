@@ -134,7 +134,7 @@ namespace Network {struct NpcStateMsg { unsigned flags=0; }; constexpr unsigned 
 ''' + '\n'.join(block(main,'static void '+fn+'(').replace('std::chrono::steady_clock::now()', 'aggroNow') if fn=='ShareAggro' else block(main,'static void '+fn+'(') for fn in ['ResumeFight','ReleaseDriven','ShareAggro']) + r'''
 #include <algorithm>
 using Clock=steady_clock;
-''' + block(coop,'static bool WaitForFirstOutfit(')+r'''
+''' + coop[coop.index('constexpr auto kOutfitPeriod'):coop.index('Clock::time_point g_joinOutfitRetry')] + block(coop,'static bool WaitForFirstOutfit(')+r'''
 namespace AimHook{void Forget(RE::Actor*){}}
 namespace Bodies {
 std::unordered_set<unsigned> g_beforeSpawn;
@@ -290,6 +290,16 @@ bool restart(int age){
 int main(){
     setup(false);me=8;
     Damage::g_npcOwners[99]={5,99,Clock::now()};
+    Damage::g_ourHitAt[99]=Clock::now();Damage::g_deathReported[99]={Clock::now(),1};
+    g_drivenRefs[99]=n.GetHandle();g_npcDamageMult[99]=1;g_drivenArmedAt[99]=Clock::now();
+    NpcLife::paused=&n;command.clear();ReleaseDriven(99,true);
+    check("held death gap clears all hit routing", !Damage::g_npcOwners.contains(99) &&
+          !Damage::g_ourHitAt.contains(99) && !Damage::g_deathReported.contains(99));
+    check("held death gap releases AI without restarting combat", NpcLife::paused==&n &&
+          !g_drivenArmedAt.contains(99) && !g_npcDamageMult.contains(99) && n.damage==1 &&
+          command=="63.evp");
+    n.damage=0;NpcLife::paused=nullptr;
+    Damage::g_npcOwners[99]={5,99,Clock::now()};
     Actor retired{99,0};
     g_drivenRefs[99]=retired.GetHandle();g_npcDamageMult[99]=77;
     command.clear();ReleaseDriven(99);
@@ -350,7 +360,8 @@ int main(){
     check("no snapshot waits",WaitForFirstOutfit(true,false,true,milliseconds(100)));
     check("snapshot pending waits",WaitForFirstOutfit(true,true,false,milliseconds(1499)));
     check("confirmed empty outfit ready",!WaitForFirstOutfit(true,true,true,milliseconds(10)));
-    check("no snapshot timeout",!WaitForFirstOutfit(true,false,false,milliseconds(1500)));
+    check("wait for legacy resend",WaitForFirstOutfit(true,false,false,milliseconds(1500)));
+    check("no snapshot timeout",!WaitForFirstOutfit(true,false,false,milliseconds(6500)));
     check("equipment disabled shows immediately",!WaitForFirstOutfit(false,false,false,milliseconds(0)));
     Actor base{0xfff00002,0},old{0xff004346,pl.x},fresh{0xff0041d9,pl.x},normal{0xff004000,pl.x};
     old.base=fresh.base=&base;normal.base=&n;

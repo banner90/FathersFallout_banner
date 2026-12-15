@@ -274,7 +274,21 @@ namespace F4MP::Coop
         std::vector<uint32_t> g_lastSentMods;
         Clock::time_point g_lastEquipSend{};
         std::unordered_map<uint32_t, std::vector<uint32_t>> g_wantEquip;  // playerId -> forms
-        struct WantMods { uint32_t weapon = 0; uint8_t count = 0; CoopModEntry mods[kMaxItemMods]{}; };
+        struct WantMods {
+            uint32_t weapon = 0;
+            uint8_t count = 0;
+            CoopModEntry mods[kMaxItemMods]{};
+            bool explicitlyEmpty = false;
+            Clock::time_point receivedAt{};
+        };
+        constexpr auto kOutfitPeriod = std::chrono::seconds(5);
+        constexpr auto kOutfitGrace = std::chrono::milliseconds(1500);
+        Clock::time_point g_joinOutfitRetry{};
+        struct BodyVis {
+            bool waitingForOutfit = false, pendingClothing = false, no3D = false;
+            Clock::time_point no3DSince{}, lastLog{}, lastFadeLog{}, shownAt{}, nextVerify{};
+        };
+        std::unordered_map<uint32_t, BodyVis> g_bodyVis;
         std::unordered_map<uint32_t, WantMods> g_wantMods;                   // playerId -> weapon mods
         std::unordered_map<uint32_t, std::vector<uint32_t>> g_appliedMods;   // body FormID -> ModKey applied
         // Quick weapon swaps (the guest went 10mm, shotgun, 10mm, laser musket within seconds in a
@@ -303,8 +317,10 @@ namespace F4MP::Coop
             msg.weaponFormId = ReadEquippedWeaponMods(pl, msg.weaponMods, msg.numWeaponMods);
             auto mods = ModKey(msg.weaponFormId, msg.weaponMods, msg.numWeaponMods);
             const auto now = Clock::now();
-            // Resend every 5 s so late joiners and respawned bodies catch up.
-            if (equipped == g_lastSentEquip && mods == g_lastSentMods && now - g_lastEquipSend < std::chrono::seconds(5)) return;
+            // An initial hello also gets one retry, coalesced across simultaneous arrivals.
+            const bool retry = g_joinOutfitRetry != Clock::time_point{} && now >= g_joinOutfitRetry;
+            if (!retry && equipped == g_lastSentEquip && mods == g_lastSentMods && now - g_lastEquipSend < kOutfitPeriod) return;
+            if (retry) g_joinOutfitRetry = {};
             if (mods != g_lastSentMods)
                 REX::INFO("[Coop] our weapon {:08X}: {} mod(s) sent", msg.weaponFormId, msg.numWeaponMods);
             g_lastSentEquip = equipped;
@@ -365,6 +381,18 @@ namespace F4MP::Coop
             return nullptr;
         }
 
+        // The applied-form cache describes requested changes, not whether clothing is visible yet.
+        std::vector<RE::TESBoundObject*> MissingClothing(const std::vector<uint32_t>& wanted, const std::vector<uint32_t>& worn)
+        {
+            std::vector<RE::TESBoundObject*> missing;
+            for (auto fid : wanted) {
+                auto* obj = LookupForm<RE::TESBoundObject>(fid);
+                if (obj && obj->GetFormType() == RE::ENUM_FORM_ID::kARMO && !IsPowerArmorItem(obj) &&
+                    !std::binary_search(worn.begin(), worn.end(), fid)) missing.push_back(obj);
+            }
+            return missing;
+        }
+
         void ApplyEquipmentToBodies()
         {
             auto* mgr = RE::ActorEquipManager::GetSingleton();
@@ -387,8 +415,7 @@ namespace F4MP::Coop
                 // Update 29: also every 10 s without a change - "naked while clothed" kept being reported, e.g. after a
                 // body's 3D was rebuilt by a cell load, where nothing had changed so nothing was checked.
                 {
-                    static std::unordered_map<uint32_t, Clock::time_point> s_periodic;
-                    auto& next = s_periodic[bodyId];
+                    auto& next = g_bodyVis[bodyId].nextVerify;
                     if (Clock::now() >= next) {
                         next = Clock::now() + std::chrono::seconds(10);
                         // At most 6 fixes per body from these checks: a game that never reports a body's worn items
@@ -398,16 +425,11 @@ namespace F4MP::Coop
                     }
                 }
                 if (auto v = g_equipVerify.find(bodyId); v != g_equipVerify.end() && Clock::now() >= v->second.at &&
-                    applied != g_appliedEquip.end()) {
-                    const auto has = CollectEquipped(body);
-                    std::vector<RE::TESBoundObject*> missing;
-                    for (uint32_t fid : applied->second) {
-                        auto* obj = LookupForm<RE::TESBoundObject>(fid);
-                        if (obj && obj->GetFormType() == RE::ENUM_FORM_ID::kARMO && !IsPowerArmorItem(obj) &&
-                            !std::binary_search(has.begin(), has.end(), fid))
-                            missing.push_back(obj);
-                    }
+                    applied != g_appliedEquip.end() && applied->second == want->second && !modsChanged) {
+                    const auto missing = MissingClothing(applied->second, CollectEquipped(body));
+                    auto& visibility = g_bodyVis[bodyId];
                     if (missing.empty()) {
+                        visibility.pendingClothing = false;
                         g_equipVerify.erase(v);
                     } else if (v->second.round == 0) {
                         if (v->second.periodic) ++g_periodicFixes[bodyId];
@@ -421,6 +443,8 @@ namespace F4MP::Coop
                         v->second = { Clock::now() + std::chrono::milliseconds(1500), 1 };
                     } else {
                         g_equipVerify.erase(v);
+                        // A missing first outfit must not respawn the actor and restart its visibility deadline.
+                        if (visibility.waitingForOutfit) continue;
                         // At most once a minute per player: an engine that never reports a body's worn items
                         // (seen in early builds) must not rebuild it over and over.
                         static std::unordered_map<uint32_t, Clock::time_point> s_rebuiltAt;
@@ -515,7 +539,12 @@ namespace F4MP::Coop
                             data != nullptr, equipped);
                 }
                 if (weaponChanged || armorRemoved) body->Reset3D(false, 0, true, 0);
-                g_equipVerify[bodyId] = { Clock::now() + std::chrono::milliseconds(1500), 0 };
+                const auto worn = CollectEquipped(body);
+                auto& visibility = g_bodyVis[bodyId];
+                visibility.pendingClothing = visibility.waitingForOutfit && !MissingClothing(w, worn).empty();
+                // If the first application failed, use the existing single clothing retry sooner.
+                const auto delay = visibility.pendingClothing ? std::chrono::milliseconds(250) : kOutfitGrace;
+                g_equipVerify[bodyId] = { Clock::now() + delay, 0 };
                 g_appliedEquip[bodyId] = w;
                 g_appliedMods[bodyId] = modKey;
                 g_stats.applied++;
@@ -525,7 +554,7 @@ namespace F4MP::Coop
                     for (auto f : v) { char b[12]; std::snprintf(b, sizeof(b), " %08X", f); out += b; }
                     return out;
                 };
-                REX::INFO("[Coop]   wanted:{} | body now has equipped:{}", list(w), list(CollectEquipped(body)));
+                REX::INFO("[Coop]   wanted:{} | body now has equipped:{}", list(w), list(worn));
             }
         }
 
@@ -568,15 +597,13 @@ namespace F4MP::Coop
         // test saw only the host's name tag after spawning it right at the end of a fast-travel
         // load. Log each body's render state now and then, undo a stuck fade-in or cull, and
         // replace a body whose 3D never shows up.
-        struct BodyVis { bool waitingForOutfit = false; Clock::time_point firstSeen{}, no3DSince{}, lastLog{}, lastFadeLog{}, shownAt{}; bool no3D = false; };
-        std::unordered_map<uint32_t, BodyVis> g_bodyVis;
-
         void WatchBodyVisibility(uint32_t pid, RE::Actor* body)
         {
             if (!body) return;
             const auto now = Clock::now();
             auto& v = g_bodyVis[body->GetFormID()];
-            if (v.firstSeen == Clock::time_point{}) v.firstSeen = now;
+            // The equipment tick can be first to see freshly loaded 3D.
+            if (v.waitingForOutfit) UpdateBodyReveal(pid, body, false);
             auto* root = body->Get3D();
             auto* fade = root ? root->IsFadeNode() : nullptr;
             auto* cell = body->GetParentCell();
@@ -1118,7 +1145,14 @@ namespace F4MP::Coop
             // A known plugin list beats the fingerprint: different lists are translated, not paused.
             const bool same = m.loadOrderHash == fp.hash || LoadOrder::Known(m.senderId);
             // A newcomer: tell them our plugins (everyone answers, so guests learn each other's lists too).
-            if (!m.isReply && m.senderId != Authority::MyId()) SendPluginList();
+            if (!m.isReply && m.senderId != Authority::MyId()) {
+                SendPluginList();
+                // Use the existing equipment message. Older peers still publish every five seconds.
+                if (g_settings.equipment && g_joinOutfitRetry == Clock::time_point{}) {
+                    g_lastSentMods.clear();  // ModKey always includes at least the weapon ID
+                    g_joinOutfitRetry = Clock::now() + kOutfitGrace;
+                }
+            }
             Authority::SetRemoteRadius(m.senderId, m.loadedRadius);
             if (m.isHost) Authority::SetHost(m.senderId);
             if (IsHost()) {
@@ -2625,6 +2659,12 @@ namespace F4MP::Coop
             }
             CoopInboxItem copy = item;
             TranslateInbound(copy, sender);
+            if (item.type == MessageType::CoopEquipment) {
+                // A load-order translation that dropped every form is not a request to strip the body.
+                const auto* before = As<CoopEquipmentMsg>(item);
+                const auto* after = As<CoopEquipmentMsg>(copy);
+                if (before && after && before->count && !after->count) return;
+            }
             DispatchOne(copy);
         }
 
@@ -2665,8 +2705,11 @@ namespace F4MP::Coop
             case MessageType::CoopEquipment:
                 if (auto* m = As<CoopEquipmentMsg>(item); m && g_settings.equipment) {
                     const uint8_t n = std::min<uint8_t>(m->count, static_cast<uint8_t>(std::size(m->forms)));
+                    if (Clock::now() - item.receivedAt > kOutfitPeriod + kOutfitGrace) break;
                     auto& want = g_wantEquip[m->senderId];
                     auto& wm = g_wantMods[m->senderId];
+                    wm.explicitlyEmpty = !m->count && !m->weaponFormId && !m->numWeaponMods;
+                    wm.receivedAt = item.receivedAt;
                     const auto oldForms = want;
                     const auto oldKey = ModKey(wm.weapon, wm.mods, wm.count);
                     want.assign(m->forms, m->forms + n);
@@ -2970,8 +3013,27 @@ namespace F4MP::Coop
         }
     }
 
+    static void ResetBodyEquipment()
+    {
+        g_joinOutfitRetry = {};
+        g_lastEquipSend = {};
+        g_lastSentEquip.clear();
+        g_lastSentMods.clear();
+        g_wantEquip.clear();
+        g_wantMods.clear();
+        g_appliedEquip.clear();
+        g_bodyVis.clear();
+        g_appliedMods.clear();
+        g_wantChangedAt.clear();
+        g_equipAppliedAt.clear();
+        g_equipVerify.clear();
+        g_periodicFixes.clear();
+        g_bodyGoreChecked.clear();
+    }
+
     void OnGameLoaded()
     {
+        ResetBodyEquipment();
         NpcLife::Clear(true);
         DynamicActors::OnGameLoaded();
         g_npcOwners.clear();
@@ -2985,15 +3047,7 @@ namespace F4MP::Coop
     {
         LoadOrder::Reset();
         WorldPause::SetRealTimeVats(false);   // single player again: VATS as the game made it
-        g_lastSentEquip.clear();
-        g_lastSentMods.clear();
-        g_wantEquip.clear();
-        g_wantMods.clear();
-        g_appliedEquip.clear();
-        g_bodyVis.clear();
-        g_appliedMods.clear();
-        g_wantChangedAt.clear();
-        g_equipAppliedAt.clear();
+        ResetBodyEquipment();
         g_npcWornSent.clear();
         g_npcWornWant.clear();
         g_npcWornApplied.clear();
@@ -3047,7 +3101,8 @@ namespace F4MP::Coop
 
     static bool WaitForFirstOutfit(bool enabled, bool received, bool applied, Clock::duration age)
     {
-        return enabled && !(received && applied) && age < std::chrono::milliseconds(1500);
+        // Allow one periodic snapshot from an older sender and a bounded application grace.
+        return enabled && !(received && applied) && age < kOutfitPeriod + kOutfitGrace;
     }
 
     // Runs in the body tick too, even when a mod mismatch skips the equipment tick.
@@ -3058,22 +3113,38 @@ namespace F4MP::Coop
         auto& v = g_bodyVis[id];
         if (newlyBound) {
             v = {};
-            v.firstSeen = Clock::now();
             v.waitingForOutfit = true;
+            // A new reference can reuse an old body's ID. Discard its local checks, not a
+            // recent player snapshot that may already have arrived before the actor was bound.
             g_appliedEquip.erase(id);
             g_appliedMods.erase(id);
+            g_equipAppliedAt.erase(id);
+            g_equipVerify.erase(id);
+            g_periodicFixes.erase(id);
+            g_bodyGoreChecked.erase(id);
+            const auto snapshot = g_wantMods.find(pid);
+            if (snapshot != g_wantMods.end() && Clock::now() - snapshot->second.receivedAt > kOutfitPeriod + kOutfitGrace) {
+                g_wantMods.erase(snapshot);
+                g_wantEquip.erase(pid);
+                g_wantChangedAt.erase(pid);
+            }
         }
         if (!v.waitingForOutfit) return;
         auto* root = body->Get3D();
         if (!root) return;
-        const auto age = Clock::now() - v.firstSeen;
+        const auto now = Clock::now();
+        if (v.shownAt == Clock::time_point{}) v.shownAt = now;
+        const auto age = now - v.shownAt;
         const bool received = g_wantEquip.contains(pid);
-        const bool applied = received && EquipmentSettled(pid, id);
+        const bool applied = received && !v.pendingClothing && EquipmentSettled(pid, id);
         v.waitingForOutfit = WaitForFirstOutfit(g_settings.equipment, received, applied, age);
         root->SetAppCulled(v.waitingForOutfit);
-        if (!v.waitingForOutfit)
-            REX::INFO("[Body] player {} actor {:#x} revealed after {} ms, equipment received {} applied {}",
-                pid, id, std::chrono::duration_cast<std::chrono::milliseconds>(age).count(), received, applied);
+        if (v.waitingForOutfit) return;
+        const char* reason = !g_settings.equipment ? "disabled" :
+            !received ? "timeout-no-snapshot" : !applied ? "timeout-not-applied" :
+            g_wantMods.at(pid).explicitlyEmpty ? "confirmed-empty" : "applied";
+        REX::INFO("[Body] player {} actor {:#x} revealed after {} ms, equipment received {} applied {} reason {}",
+            pid, id, std::chrono::duration_cast<std::chrono::milliseconds>(age).count(), received, applied, reason);
     }
 
     bool EquipmentSettled(uint32_t playerId, uint32_t bodyId)

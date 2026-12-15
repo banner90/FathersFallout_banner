@@ -1,12 +1,16 @@
-# Coop Relay 0.30.4 test branch
+# Coop Relay 0.30.5 test branch
 
-Unofficial modified Windows x64 client by banner90. For the published 0.30.3 Alpha, see the [release guide](RELEASE.md). This branch is for testing repeated falls and recovery of mirrored settlers.
+Unofficial modified Windows x64 client by banner90. For the published 0.30.3 Alpha, see the [release guide](RELEASE.md).
 
-Use the same test client on every participating PC with the [0.30.1 dedicated server](https://github.com/banner90/FathersFallout_banner/releases/tag/v0.30.1-alpha). Back up saves before testing. The NPC state packet is still 36 bytes. Only updated clients can distinguish temporary incapacitation from death reliably in these messages.
+Use this test client on every participating PC with the [0.30.1 dedicated server](https://github.com/banner90/FathersFallout_banner/releases/tag/v0.30.1-alpha). The protocol and 36-byte NPC state packet are unchanged. Back up the save and its matching .f4se file. Keep the DLL in the launcher’s mod folder and in Data/F4SE/Plugins identical. Check F1 for **Coop Relay 0.30.5 (modified, test)**.
 
-- Check F1 for **Coop Relay 0.30.4 (modified, test)**. Compare `[NpcLife]` entries in the two clients’ logs using the source reference and player ID. Local FormIDs may change on reconnect.
-- Test down, recovery, death, save/load and ownership changes. On a protected remote copy, a reported death may be displayed as a stable downed pose. This preserves protection and may leave the copy without corpse interaction.
-- The offline tests simulate engine calls. In-game animation, recovery and looting still need multiplayer verification.
+- Compare both clients’ [NpcLife] messages by source reference and player ID. On a brief state gap, a protected copy of a confirmed dead NPC can keep its downed pose for up to 15 more seconds. Test recovery, travel, disconnect and save/load. A downed pose may still lack corpse interaction.
+- In a settlement, check [Workshop] for isolated legacy links. Test a settler, a worker assignment, a wall and a buildable turret. Old links are retained in BLDS. This build does not merge similar actors or remove existing copies. Actor builds without a recognized turret recipe are skipped.
+- Join, approach and fast-travel together. Check [Body] for applied equipment, a confirmed empty outfit or a timeout. A missing outfit can delay display by up to 6.5 seconds after the model loads. A timeout may still show the default appearance.
+
+Offline regression tests cover these state transitions. Multiplayer animation, clothing and settlement behavior still need in-game verification.
+
+FathersFallout - Copyright (C) 2026 FatherLamb
 
 F4MP - Copyright (C) 2020 Alin Octavian, Benjamin Kyd. F4MP rework by Jous99.
 

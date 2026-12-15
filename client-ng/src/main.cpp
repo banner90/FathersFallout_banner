@@ -3071,11 +3071,11 @@ namespace F4MP
             best == pl ? 0x14u : best->GetFormID());
     }
 
-    static void ReleaseDriven(uint32_t localFid)
+    static void ReleaseDriven(uint32_t localFid, bool keepDeathPose = false)
     {
         // Invalidate hit routing before any command can resume local AI.
         Coop::ReleaseNpcMirror(localFid);
-        NpcLife::Release(localFid);
+        if (!keepDeathPose) NpcLife::Release(localFid);
         GraphOverride::SetMirror(localFid, false);
         GraphOverride::ClearMirrorSpeed(localFid);
         g_npcAnim.erase(localFid);
@@ -3098,7 +3098,7 @@ namespace F4MP
             g_drivenArmedAt.erase(it);
         }
         if (auto* f = RE::TESForm::GetFormByID(localFid); auto* a = f ? f->As<RE::Actor>() : nullptr) {
-            if (armed && a == original) ResumeFight(a);
+            if (armed && !keepDeathPose && a == original) ResumeFight(a);
         }
         if (auto it = g_npcDamageMult.find(localFid); it != g_npcDamageMult.end()) {
             auto* f = RE::TESForm::GetFormByID(localFid);
@@ -3232,6 +3232,7 @@ namespace F4MP
         g_drivenArmedAt.clear();  // leaving co-op must not initiate a new fight
         for (auto& [fid, handle] : g_drivenRefs) ReleaseDriven(fid);
         g_drivenRefs.clear();
+        NpcLife::Clear(false);  // also restore poses detached while state packets were missing
         g_npcSamples.clear();
         GraphOverride::KeepMirrorSpeeds({});
     }
@@ -3248,6 +3249,8 @@ namespace F4MP
         // Do not reapply temporary recovery flags between pre-travel cleanup and the autosave.
         const auto tick = std::chrono::steady_clock::now();
         const bool allowPose = tick >= g_travelHoldUntil && tick - g_travelGoneAt >= std::chrono::seconds(10);
+        const bool allowGap = allowPose && !(g_mirrorOff & 1);
+        NpcLife::PruneGaps(allowGap);
         const uint32_t me = net.GetPlayerId();
         auto npcs = net.GetRemoteNpcs();
         std::unordered_set<uint32_t> seen;
@@ -3540,8 +3543,19 @@ namespace F4MP
         GraphOverride::KeepMirrorSpeeds(mirroredNow);
         // No longer mirrored (owner stopped sending it, or the area is ours now): free its AI.
         for (auto it = g_drivenRefs.begin(); it != g_drivenRefs.end();) {
-            if (!seen.contains(it->first)) { ReleaseDriven(it->first); it = g_drivenRefs.erase(it); }
-            else ++it;
+            const auto local = it->first;
+            if (seen.contains(local)) { ++it; continue; }
+            // A missing state is not an ownership change. Never keep an old
+            // pose if a packet was present but rejected (3D, ownership, etc.).
+            bool keepPose = false;
+            uint32_t owner{}, source{};
+            if (allowGap && local >= DynamicActors::kRuntimeIdStart &&
+                DynamicActors::OwnerOf(local, owner, source) && !npcs.contains((uint64_t(owner) << 32) | source)) {
+                auto ref = it->second.get();
+                keepPose = ref && ref->GetFormID() == local && NpcLife::HoldForGap(ref->As<RE::Actor>());
+            }
+            ReleaseDriven(local, keepPose);
+            it = g_drivenRefs.erase(it);
         }
     }
 
@@ -3972,7 +3986,7 @@ namespace F4MP
     static void __stdcall RenderMenu()
     {
         auto& net = Network::NetworkClient::GetInstance();
-        ImGuiMCP::TextDisabled("Coop Relay 0.30.4 (modified, test)");
+        ImGuiMCP::TextDisabled("Coop Relay 0.30.5 (modified, test)");
         ImGuiMCP::TextDisabled("FathersFallout - Copyright (C) 2026 FatherLamb");
         ImGuiMCP::TextDisabled("F4MP - Copyright (C) 2020 Alin Octavian, Benjamin Kyd. Rework by Jous99.");
         Downed::RenderMenu();
@@ -4280,7 +4294,7 @@ F4SE_PLUGIN_LOAD(const F4SE::LoadInterface* a_f4se)
 {
     const bool logReady = F4MP::CrashLog::KeepPreviousLog(a_f4se->GetSaveFolderName());
     F4SE::Init(a_f4se, { .log = logReady, .trampoline = true, .trampolineSize = 2048 });
-    REX::INFO("Coop Relay 0.30.4 (modified, test)");
+    REX::INFO("Coop Relay 0.30.5 (modified, test)");
     REX::INFO("FathersFallout - Copyright (C) 2026 FatherLamb");
     REX::INFO("F4MP - Copyright (C) 2020 Alin Octavian, Benjamin Kyd. Rework by Jous99. (GPL v3 + NOTICE)");
     REX::INFO("[FathersFallout] plugin loaded (CommonLibF4)");

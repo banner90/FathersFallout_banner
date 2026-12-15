@@ -46,6 +46,7 @@ namespace F4MP::NpcLife
             bool initialized{}, paused{}, held{}, setNoRecovery{}, placedPose{};
             unsigned attempts{}, moves{};
             Clock::time_point nextAttempt{}, nextMove{}, deadSince{}, nextRevive{}, nextCalm{};
+            Clock::time_point gapSince{};
         };
         std::unordered_map<uint32_t, Mirror> mirrors;
 
@@ -55,6 +56,30 @@ namespace F4MP::NpcLife
             return actor->GetFormID() >= DynamicActors::kRuntimeIdStart &&
                    DynamicActors::OwnerOf(actor->GetFormID(), owner, source) &&
                    owner == m.owner && source == m.source && !DynamicActors::IsOurCompanion(actor);
+        }
+
+        bool Guarded(RE::Actor* actor)
+        {
+            auto* base = actor->GetNPC();
+            return actor->boolFlags.any(Flag::kEssential) || actor->boolFlags.any(Flag::kProtected) ||
+                   (base && (base->IsEssential() || base->IsProtected()));
+        }
+
+        bool ValidGapPose(RE::Actor* actor, const Mirror& m)
+        {
+            return m.last == Report::Dead && m.held && m.placedPose &&
+                   m.source >= DynamicActors::kRuntimeIdStart && actor && m.handle.get().get() == actor &&
+                   !actor->IsDeleted() && !actor->IsDisabled() && actor->Get3D() &&
+                   Local(actor) == Life::kEssentialDown && Guarded(actor) && SameCopy(actor, m) &&
+                   DynamicActors::Resolve(m.owner, m.source) == actor;
+        }
+
+        void EndGap(uint32_t id, Mirror& m, const char* reason)
+        {
+            if (m.gapSince == Clock::time_point{}) return;
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - m.gapSince).count();
+            REX::INFO("[NpcLife] p{} {:#x} -> {:#x} pose gap ended after {} ms ({})", m.owner, m.source, id, ms, reason);
+            m.gapSince = {};
         }
 
         // Only a generated remote actor may be held. Do not modify a template,
@@ -71,7 +96,7 @@ namespace F4MP::NpcLife
             if (life == Life::kAlive) {
                 GraphOverride::AllowIdles(actor->GetFormID(), 350);
                 actor->SetLifeState(Life::kEssentialDown);
-                m.placedPose = Down(Local(actor));
+                m.placedPose = Local(actor) == Life::kEssentialDown;
             }
             REX::INFO("[NpcLife] p{} {:#x} -> {:#x} held protected copy life {} -> {}, applied pose {}",
                 m.owner, m.source, actor->GetFormID(), static_cast<int>(life), static_cast<int>(Local(actor)), m.placedPose);
@@ -84,8 +109,8 @@ namespace F4MP::NpcLife
             auto* actor = ref ? ref->As<RE::Actor>() : nullptr;
             if (actor && !actor->IsDeleted()) {
                 if (m.setNoRecovery) actor->boolFlags.reset(Flag::kNoBleedoutRecovery);
-                // A naturally downed actor recovers on its own. Never resurrect a corpse.
-                if (m.placedPose && Down(Local(actor)) && !actor->IsDisabled() && actor->Get3D()) {
+                // Restore only the exact pose we applied. A new bleedout or death belongs to the engine.
+                if (m.placedPose && Local(actor) == Life::kEssentialDown && !actor->IsDisabled() && actor->Get3D()) {
                     if (auto* avs = RE::ActorValue::GetSingleton(); avs && avs->health) {
                         const float hp = actor->GetActorValue(*avs->health);
                         if (hp < 1.0f) actor->RestoreActorValue(*avs->health, 1.0f - hp);
@@ -142,8 +167,43 @@ namespace F4MP::NpcLife
     void Release(uint32_t local)
     {
         if (auto it = mirrors.find(local); it != mirrors.end()) {
+            EndGap(local, it->second, "released");
             LetGo(it->second);
             mirrors.erase(it);
+        }
+    }
+
+    bool HoldForGap(RE::Actor* actor)
+    {
+        if (!actor) return false;
+        const auto id = actor->GetFormID();
+        auto it = mirrors.find(id);
+        if (it == mirrors.end() || !ValidGapPose(actor, it->second)) return false;
+        auto& m = it->second;
+        if (m.gapSince == Clock::time_point{}) {
+            m.gapSince = Clock::now();
+            REX::INFO("[NpcLife] p{} {:#x} -> {:#x} missing state, retaining protected death pose", m.owner, m.source, id);
+        }
+        return true;
+    }
+
+    void PruneGaps(bool allowPose)
+    {
+        // NpcState expires after 3 s. A copy has a separate lifetime, extended
+        // by spawn announcements. Bound this grace even if those keep coming.
+        const auto now = Clock::now();
+        for (auto it = mirrors.begin(); it != mirrors.end();) {
+            auto& m = it->second;
+            if (m.gapSince == Clock::time_point{}) { ++it; continue; }
+            auto ref = m.handle.get();
+            auto* actor = ref ? ref->As<RE::Actor>() : nullptr;
+            const char* reason = !allowPose ? "pose disabled" :
+                                 !ValidGapPose(actor, m) ? "copy or pose changed" :
+                                 now - m.gapSince >= 15s ? "grace expired" : nullptr;
+            if (!reason) { ++it; continue; }
+            EndGap(it->first, m, reason);
+            LetGo(m);
+            it = mirrors.erase(it);
         }
     }
 
@@ -156,12 +216,21 @@ namespace F4MP::NpcLife
 
     void BeforeSave()
     {
-        for (auto& [_, m] : mirrors) LetGo(m);
+        for (auto it = mirrors.begin(); it != mirrors.end();) {
+            auto& m = it->second;
+            LetGo(m);
+            if (m.gapSince == Clock::time_point{}) { ++it; continue; }
+            EndGap(it->first, m, "before save or travel");
+            it = mirrors.erase(it);
+        }
     }
 
     void Clear(bool afterLoad)
     {
-        if (!afterLoad) BeforeSave();  // never apply pre-load handles to a different save
+        for (auto& [id, m] : mirrors) {
+            EndGap(id, m, afterLoad ? "loaded save" : "session ended");
+            if (!afterLoad) LetGo(m);  // never apply pre-load handles to a different save
+        }
         mirrors.clear();
     }
 
@@ -172,6 +241,7 @@ namespace F4MP::NpcLife
         auto& m = mirrors[id];
         if (!m.initialized || m.owner != owner || m.source != source || m.handle.get().get() != actor) {
             if (m.initialized) {
+                EndGap(id, m, "identity changed");
                 LetGo(m);
                 Coop::ReleaseNpcMirror(id);
             }
@@ -183,6 +253,11 @@ namespace F4MP::NpcLife
         }
 
         const auto report = Read(s);
+        if (m.gapSince != Clock::time_point{}) {
+            EndGap(id, m, report == Report::Dead ? "same death resumed" : "state changed");
+            if (!allowPose || !ValidGapPose(actor, m) || report == Report::Pending)
+                LetGo(m);
+        }
         const auto life = Local(actor);
         const bool change = !m.initialized || report != m.last;
         if (change && (report != Report::Up || m.initialized)) {
@@ -238,9 +313,7 @@ namespace F4MP::NpcLife
         }
         if (report == Report::Pending) return false;
 
-        auto* base = actor->GetNPC();
-        const bool essential = actor->boolFlags.any(Flag::kEssential) || (base && base->IsEssential());
-        const bool guarded = essential || actor->boolFlags.any(Flag::kProtected) || (base && base->IsProtected());
+        const bool guarded = Guarded(actor);
         if (report == Report::Down || guarded || Down(life)) {
             // A kill without an attacker may only knock a protected settler down. Never
             // loop that kill or lift protection. Hold only the generated copy, even if

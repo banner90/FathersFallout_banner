@@ -987,7 +987,7 @@ namespace F4MP
                 }
                 // Test helpers for sync/Activity: "f4mp:act <what> <actor> ..." where actor is a FormID in hex,
                 // "body" (the first player body) or "player". info | seat <furn> [marker] | unseat [i m u] |
-                // idle <idle> | pa [frameBase] [pieces...] | paout; "f4mp:act near" describes actors around us.
+                // idle <idle>. "f4mp:act near" describes actors around us.
                 if (cmd.rfind("f4mp:act ", 0) == 0) {
                     std::istringstream in(cmd.substr(9));
                     std::string what, who;
@@ -1023,11 +1023,8 @@ namespace F4MP
                         auto* f = RE::TESForm::GetFormByID(args[0]);
                         const bool ok = Activity::PlayIdle(a, f ? f->As<RE::TESIdleForm>() : nullptr);
                         REX::INFO("[Bridge] act idle {:#x} {:#x} -> {}", a->GetFormID(), args[0], ok);
-                    } else if (what == "pa") {
-                        const uint32_t base = args.empty() ? 0 : args[0];
-                        Activity::EnterPowerArmor(a, base, args.size() > 1 ? args.data() + 1 : nullptr, args.size() > 1 ? static_cast<int>(args.size() - 1) : 0);
-                    } else if (what == "paout") {
-                        Activity::ExitPowerArmor(a);
+                    } else if (what == "pa" || what == "paout") {
+                        REX::INFO("[Bridge] remote power armor frames are disabled");
                     } else if (what == "seq") {
                         // seq <steps...> in one go: name=0|1 sets a bool, name:=<float> a float, name#=<int> an int,
                         // anything else is sent as an event; each result is logged.
@@ -1718,7 +1715,7 @@ namespace F4MP
     static std::chrono::steady_clock::time_point g_travelHoldUntil;   // no body spawns before (fast travel)
     static std::chrono::steady_clock::time_point g_travelGoneAt;      // when we let a fast travel go
 
-    // Bodies, their lights and the frames we gave them leave the world. They respawn ~3 s later
+    // Bodies and their lights leave the world. They respawn ~3 s later
     // through the normal "body is gone" path; these respawns don't count against the cap.
     static void RemoveBodiesFromWorld(const char* why)
     {
@@ -1731,8 +1728,8 @@ namespace F4MP
         g_lastHeading.clear();
         g_animState.clear();
         g_spawnAt = std::chrono::steady_clock::now();
-        Activity::Reset();   // the frames we gave bodies (runtime references) mustn't go into the save either
-        BodyLights::Clear(); // nor their lights
+        Activity::Reset();
+        BodyLights::Clear();
     }
 
     // Called on F4SE kPreSaveGame: never write bodies into the save.
@@ -2706,7 +2703,7 @@ namespace F4MP
             const bool senderStands = clockNow - st.lastRxMoveAt > std::chrono::milliseconds(800);
             bool swimming = false;
             const bool bodySwims = actor->GetGraphVariableImplBool("bIsSwimming", swimming) && swimming;
-            int stepVerdict = StepWatch(actor, st, st.moving, st.smoothSpeed, rp.isJumping || rp.isSneaking || Activity::BodyInPowerArmor(pid) || bodySwims, senderStands, 1500, true);
+            int stepVerdict = StepWatch(actor, st, st.moving, st.smoothSpeed, rp.isJumping || rp.isSneaking || bodySwims, senderStands, 1500, true);
             if (g_forceReEquip.exchange(false)) stepVerdict = 3;
             switch (stepVerdict) {
             case 1: {
@@ -3986,7 +3983,7 @@ namespace F4MP
     static void __stdcall RenderMenu()
     {
         auto& net = Network::NetworkClient::GetInstance();
-        ImGuiMCP::TextDisabled("Coop Relay 0.30.5 (modified, test)");
+        ImGuiMCP::TextDisabled("Coop Relay 0.30.6 (modified, test)");
         ImGuiMCP::TextDisabled("FathersFallout - Copyright (C) 2026 FatherLamb");
         ImGuiMCP::TextDisabled("F4MP - Copyright (C) 2020 Alin Octavian, Benjamin Kyd. Rework by Jous99.");
         Downed::RenderMenu();
@@ -4249,6 +4246,7 @@ namespace F4MP
 
         if (a_msg->type == F4SE::MessagingInterface::kGameDataReady) {
             F4MP::CrashLog::Reassert();
+            F4MP::Workshop::RegisterWorkshopEvents();
             // Keep simulating while the window is unfocused. A host that alt-tabs would
             // otherwise freeze the shared world and queue every incoming sync message.
             auto* alwaysActive = RE::GetINISetting("bAlwaysActive:General");
@@ -4294,7 +4292,7 @@ F4SE_PLUGIN_LOAD(const F4SE::LoadInterface* a_f4se)
 {
     const bool logReady = F4MP::CrashLog::KeepPreviousLog(a_f4se->GetSaveFolderName());
     F4SE::Init(a_f4se, { .log = logReady, .trampoline = true, .trampolineSize = 2048 });
-    REX::INFO("Coop Relay 0.30.5 (modified, test)");
+    REX::INFO("Coop Relay 0.30.6 (modified, test)");
     REX::INFO("FathersFallout - Copyright (C) 2026 FatherLamb");
     REX::INFO("F4MP - Copyright (C) 2020 Alin Octavian, Benjamin Kyd. Rework by Jous99. (GPL v3 + NOTICE)");
     REX::INFO("[FathersFallout] plugin loaded (CommonLibF4)");

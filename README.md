@@ -1,9 +1,14 @@
-# Coop Relay 0.30.5 test branch
+# Coop Relay 0.30.6 test branch
 
 Unofficial modified Windows x64 client by banner90. For the published 0.30.3 Alpha, see the [release guide](RELEASE.md).
 
-Use this test client on every participating PC with the [0.30.1 dedicated server](https://github.com/banner90/FathersFallout_banner/releases/tag/v0.30.1-alpha). The protocol and 36-byte NPC state packet are unchanged. Back up the save and its matching .f4se file. Keep the DLL in the launcher’s mod folder and in Data/F4SE/Plugins identical. Check F1 for **Coop Relay 0.30.5 (modified, test)**.
+Use this test client on every participating PC with the [0.30.1 dedicated server](https://github.com/banner90/FathersFallout_banner/releases/tag/v0.30.1-alpha). The protocol and 36-byte NPC state packet are unchanged. Back up the save and its matching .f4se file. Keep the DLL in the launcher’s mod folder and in Data/F4SE/Plugins identical. Check F1 for **Coop Relay 0.30.6 (modified, test)**.
 
+Use a separate test save from before the problem. The client cannot restore lost buildings or repair an existing save that points to a deleted power armor frame.
+
+- Open a different workshop, travel back and compare the original structures and wires. The client only sends a removal after seeing the same live reference in the current workshop and then seeing it marked deleted. Storage and temporary disabling can leave copies on other PCs. Recipients wait for a 500 ms gap, check the sender’s position and ignore batches of more than eight removals per sender. Rapid legitimate edits may need manual reconciliation. Check [Workshop] on both PCs.
+- Enter and exit a real power armor frame locally. Teammates may appear in ordinary clothing. Their mirrored bodies no longer create usable frames or leave parked replicas behind.
+- Load another save and reconnect. Check that pending workshop edits and NPC equipment from the previous save are gone.
 - Compare both clients’ [NpcLife] messages by source reference and player ID. On a brief state gap, a protected copy of a confirmed dead NPC can keep its downed pose for up to 15 more seconds. Test recovery, travel, disconnect and save/load. A downed pose may still lack corpse interaction.
 - In a settlement, check [Workshop] for isolated legacy links. Test a settler, a worker assignment, a wall and a buildable turret. Old links are retained in BLDS. This build does not merge similar actors or remove existing copies. Actor builds without a recognized turret recipe are skipped.
 - Join, approach and fast-travel together. Check [Body] for applied equipment, a confirmed empty outfit or a timeout. A missing outfit can delay display by up to 6.5 seconds after the model loads. A timeout may still show the default appearance.

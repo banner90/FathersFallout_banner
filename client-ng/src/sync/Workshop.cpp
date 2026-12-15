@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cctype>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -28,6 +29,7 @@
 namespace F4MP::Workshop
 {
     using namespace Network;
+    static void RemoveWire(uint32_t fid);
 
     namespace
     {
@@ -170,6 +172,24 @@ namespace F4MP::Workshop
             return false;
         }
 
+        // The workshop UI can open after a different settlement has unloaded. Only
+        // references seen alive in this edit session can subsequently be scrapped.
+        // A missing, disabled or recycled reference is never evidence of a scrap.
+        std::atomic<uint32_t> g_openBench{};
+        uint32_t g_activeBench = 0;
+        std::unordered_map<uint32_t, RE::ObjectRefHandle> g_observed;
+        void Observe(RE::TESObjectREFR* ref)
+        {
+            g_observed.try_emplace(ref->GetFormID(), ref->GetHandle());
+        }
+
+        bool LocalDeletion(uint32_t fid, RE::TESObjectREFR* ref)
+        {
+            if (!g_activeBench || !ref || !ref->IsDeleted()) return false;
+            const auto it = g_observed.find(fid);
+            return it != g_observed.end() && it->second.get().get() == ref;
+        }
+
         bool Moved(const Tracked& t, const RE::TESObjectREFR* ref)
         {
             const auto p = ref->data.location, a = ref->data.angle;
@@ -265,6 +285,7 @@ namespace F4MP::Workshop
 
         void Scan(bool baseline)
         {
+            if (baseline) g_observed.clear();
             ScanPluginRefs(baseline);
             ScanWires(baseline);
             ScanWorkers(baseline);
@@ -273,6 +294,11 @@ namespace F4MP::Workshop
             // New objects: built just now (menu open) or simply loaded (baseline, not shared).
             ForEachBuilt([&](RE::TESObjectREFR* ref) {
                 const uint32_t fid = ref->GetFormID();
+                if (g_activeBench) {
+                    auto* linked = ref->GetLinkedRef(kw);
+                    if (!linked || linked->GetFormID() != g_activeBench) return;
+                    Observe(ref);
+                }
                 auto it = g_tracked.find(fid);
                 if (it == g_tracked.end()) {
                     // A copy of someone else's build still being placed: not ours to announce.
@@ -314,17 +340,24 @@ namespace F4MP::Workshop
                     REX::INFO("[Workshop] moved {:#x}: sent", fid);
                 }
             });
-            // Shared objects that were scrapped or stored.
-            std::vector<uint32_t> gone;
-            for (auto& [fid, t] : g_tracked) {
+            // Storage may also disable a reference temporarily. Do not infer a
+            // permanent change from that transition or send deletes on menu open.
+            if (baseline || !g_activeBench) return;
+            for (const auto& [fid, handle] : g_observed) {
+                auto it = g_tracked.find(fid);
+                if (it == g_tracked.end()) continue;
                 auto* ref = Lookup<RE::TESObjectREFR>(fid);
-                if (IsUsableBuild(t, ref) && Gone(ref)) gone.push_back(fid);
-            }
-            for (uint32_t fid : gone) {
-                const Tracked t = g_tracked[fid];
-                g_tracked.erase(fid);
+                if (!LocalDeletion(fid, ref) || !IsUsableBuild(it->second, ref)) continue;
+                auto* linked = ref->GetLinkedRef(kw);
+                if (linked && linked->GetFormID() != g_activeBench) continue;
+                const Tracked t = it->second;
+                if (t.shared) {
+                    auto reverse = g_byKey.find(t.key);
+                    if (reverse == g_byKey.end() || reverse->second != fid) continue;
+                    g_byKey.erase(reverse);
+                }
+                g_tracked.erase(it);
                 if (!t.shared) continue;
-                g_byKey.erase(t.key);
                 CoopBuildRemovedMsg msg{};
                 msg.ownerId = t.key.owner;
                 msg.ownerRefFormId = t.key.ref;
@@ -464,6 +497,104 @@ namespace F4MP::Workshop
             auto* live = Lookup<RE::TESObjectREFR>(fid);
             return IsUsableBuild(row->second, live) && !Gone(live) ? fid : 0;
         }
+
+        // Protocol 17 has no explicit edit transaction. A peer on an older build
+        // can report a whole settlement missing in a single scan. Wait for a
+        // quiet interval and reject the entire burst, including its first rows.
+        using RemovalClock = std::chrono::steady_clock;
+        struct PendingRemoval {
+            Key key;
+            bool wire;
+            uint32_t fid;
+            RE::ObjectRefHandle handle;
+        };
+        struct RemovalBatch {
+            RemovalClock::time_point last{};
+            unsigned count = 0;
+            std::vector<PendingRemoval> items;
+        };
+        std::unordered_map<uint32_t, RemovalBatch> g_removals;
+        constexpr unsigned kMaxRemovals = 8;
+
+        RE::TESObjectREFR* RemovalTarget(Key key, bool wire)
+        {
+            if (!key.owner || key.ref < kDynamicFormIdStart) return nullptr;
+            if (!wire) return Lookup<RE::TESObjectREFR>(LocalFor(key.owner, key.ref));
+            auto lookup = g_wireByKey.find(key);
+            if (lookup == g_wireByKey.end() || lookup->second < kDynamicFormIdStart) return nullptr;
+            auto row = g_wires.find(lookup->second);
+            if (row == g_wires.end() || !row->second.shared || row->second.key != key) return nullptr;
+            auto* ref = Lookup<RE::TESObjectREFR>(lookup->second);
+            return ref && !Gone(ref) && IsWire(ref) ? ref : nullptr;
+        }
+
+        bool SenderNear(const PlayerPositionMsg& p, RE::TESObjectREFR* ref)
+        {
+            return p.cellId && p.cellId == Authority::SpaceOf(ref) &&
+                Dist({p.x, p.y, p.z}, ref->GetPosition()) <= kScanRadius;
+        }
+
+        void QueueRemoval(uint32_t sender, Key key, bool wire)
+        {
+            if (!sender || !key.owner || key.ref < kDynamicFormIdStart) return;
+            auto& batch = g_removals[sender];
+            batch.last = RemovalClock::now();
+            if (++batch.count > kMaxRemovals) {
+                if (batch.count == kMaxRemovals + 1) {
+                    batch.items.clear();
+                    REX::INFO("[Workshop] blocked removal burst from player {} (limit {})", sender, kMaxRemovals);
+                }
+                return;
+            }
+            auto* ref = RemovalTarget(key, wire);
+            if (!ref) return;
+            const auto players = NetworkClient::GetInstance().GetRemotePlayers();
+            auto it = players.find(sender);
+            if (it == players.end() || !SenderNear(it->second, ref)) return;
+            batch.items.push_back({ key, wire, ref->GetFormID(), ref->GetHandle() });
+        }
+
+        // A later move or placement for the same key supersedes a delayed
+        // removal. Keep the original count for burst detection.
+        void CancelRemoval(Key key, bool wire)
+        {
+            for (auto& [sender, batch] : g_removals)
+                std::erase_if(batch.items, [&](const auto& item) { return item.key == key && item.wire == wire; });
+        }
+
+        void DrainRemovals(RemovalClock::time_point now)
+        {
+            if (g_removals.empty()) return;
+            for (auto it = g_removals.begin(); it != g_removals.end();) {
+                if (now - it->second.last < std::chrono::milliseconds(500)) { ++it; continue; }
+                const auto sender = it->first;
+                auto batch = std::move(it->second);
+                it = g_removals.erase(it);
+                if (batch.items.empty()) continue;
+                const auto players = NetworkClient::GetInstance().GetRemotePlayers();
+                auto peer = players.find(sender);
+                if (peer == players.end()) continue;
+                for (const auto& item : batch.items) {
+                    auto* ref = RemovalTarget(item.key, item.wire);
+                    if (!ref || ref->GetFormID() != item.fid || item.handle.get().get() != ref ||
+                        !SenderNear(peer->second, ref)) continue;
+                    if (item.wire) {
+                        std::erase_if(g_wireRetry, [&](const auto& queued) {
+                            return queued.first.ownerKey == item.key.owner && queued.first.wireRefFormId == item.key.ref;
+                        });
+                        g_wireByKey.erase(item.key);
+                        g_wires.erase(item.fid);
+                        RemoveWire(item.fid);
+                    } else {
+                        g_byKey.erase(item.key);
+                        g_tracked.erase(item.fid);
+                        ref->Disable();
+                        ref->SetDelete(true);
+                    }
+                    REX::INFO("[Workshop] player {} scrapped {:#x} wire={}", sender, item.fid, item.wire);
+                }
+            }
+        }
     }
 
     static void PlaceCopy(const CoopBuildPlacedMsg& m);
@@ -580,6 +711,7 @@ namespace F4MP::Workshop
 
     void Tick()
     {
+        DrainRemovals(RemovalClock::now());
         PropsTick();
         for (int i = 0; i < 8 && !g_toPlace.empty(); ++i) {
             PlaceCopy(g_toPlace.front());
@@ -621,19 +753,52 @@ namespace F4MP::Workshop
             REX::INFO("[Workshop] workshop menu {} ({} runtime refs in range, {} linked to a workbench, {} tracked)",
                 open ? "opened" : "closed", n, linked, g_tracked.size());
         }
-        if (open && !g_menuWasOpen) {
+        const uint32_t bench = g_openBench.load();
+        if (open && (!g_menuWasOpen || (bench && bench != g_activeBench))) {
+            g_activeBench = bench;
+            REX::INFO("[Workshop] edit bench={:08X} removal tracking={}", bench, bench != 0);
             Scan(true);                                   // what was already there: not new builds
             g_nextScan = now + std::chrono::milliseconds(500);
         } else if ((open && now >= g_nextScan) || (!open && g_menuWasOpen)) {   // + one last pass on close
             Scan(false);
             g_nextScan = now + std::chrono::milliseconds(500);
         }
+        if (!open && g_menuWasOpen) {
+            g_activeBench = 0;
+            g_observed.clear();
+        }
         g_menuWasOpen = open;
+    }
+
+    void RegisterWorkshopEvents()
+    {
+        // Only transfer the bench ID out of the engine callback. Tick owns
+        // the edit session and keeps it alive for the final scan on close.
+        class ModeSink final : public RE::BSTEventSink<RE::Workshop::WorkshopModeEvent>
+        {
+        public:
+            RE::BSEventNotifyControl ProcessEvent(const RE::Workshop::WorkshopModeEvent& e,
+                RE::BSTEventSource<RE::Workshop::WorkshopModeEvent>*) override
+            {
+                g_openBench = e.start && e.workshop ? e.workshop->GetFormID() : 0;
+                return RE::BSEventNotifyControl::kContinue;
+            }
+        };
+        static ModeSink sink;
+        static const bool registered = [] {
+            RE::Workshop::RegisterForWorkshopModeEvent(&sink);
+            return true;
+        }();
+        (void)registered;
     }
 
     void OnPlaced(const CoopBuildPlacedMsg& m)
     {
-        if (g_byKey.count({ m.ownerKey, m.refFormId })) return;
+        const Key key{ m.ownerKey, m.refFormId };
+        if (g_byKey.count(key)) {
+            CancelRemoval(key, false);
+            return;
+        }
         g_toPlace.push_back(m);
     }
 
@@ -712,13 +877,17 @@ namespace F4MP::Workshop
             auto* tes = RE::TES::GetSingleton();
             auto* pl = RE::PlayerCharacter::GetSingleton();
             if (!tes || !pl) return;
-            std::unordered_set<uint32_t> seen;
+            auto* bench = Lookup<RE::TESObjectREFR>(g_activeBench);
             tes->ForEachReferenceInRange(pl->GetPosition(), kScanRadius, [&](RE::TESObjectREFR* w) {
                 if (!w || w->GetFormID() < kDynamicFormIdStart || Gone(w) || !IsWire(w)) return RE::BSContainer::ForEachResult::kContinue;
                 RE::ExtraPowerLinks::Element ea{}, eb{};
                 if (!WireEnds(w, ea, eb)) return RE::BSContainer::ForEachResult::kContinue;   // still being dragged out
                 const uint32_t fid = w->GetFormID();
-                seen.insert(fid);
+                if (g_activeBench) {
+                    if (!bench || !RE::Workshop::IsLocationWithinBuildableArea(*bench, w->GetPosition()))
+                        return RE::BSContainer::ForEachResult::kContinue;
+                    Observe(w);
+                }
                 RE::NiPoint3 half;
                 float slack = 0, thick = 0;
                 WireShape(w, half, slack, thick);
@@ -741,18 +910,20 @@ namespace F4MP::Workshop
                 }
                 return RE::BSContainer::ForEachResult::kContinue;
             });
-            // Shared wires scrapped here (ours, or a copy of someone else's): everyone scraps theirs.
+            if (baseline || !bench) return;
             for (auto it = g_wires.begin(); it != g_wires.end();) {
                 auto* w = Lookup<RE::TESObjectREFR>(it->first);
-                if (seen.count(it->first) || (w && !Gone(w))) { ++it; continue; }
-                if (it->second.shared && !baseline) {
+                if (!LocalDeletion(it->first, w) || !IsWire(w)) { ++it; continue; }
+                if (it->second.shared) {
+                    const auto reverse = g_wireByKey.find(it->second.key);
+                    if (reverse == g_wireByKey.end() || reverse->second != it->first) { ++it; continue; }
                     CoopWireRemovedMsg msg{};
                     msg.ownerKey = it->second.key.owner;
                     msg.wireRefFormId = it->second.key.ref;
                     Send(MessageType::CoopWireRemoved, msg);
                     REX::INFO("[Workshop] wire {:#x} scrapped: sent", it->first);
+                    g_wireByKey.erase(reverse);
                 }
-                g_wireByKey.erase(it->second.key);
                 it = g_wires.erase(it);
             }
         }
@@ -763,8 +934,14 @@ namespace F4MP::Workshop
             auto* a = Lookup<RE::TESObjectREFR>(LocalSeat(m.aOwner, m.aRef));
             auto* b = Lookup<RE::TESObjectREFR>(LocalSeat(m.bOwner, m.bRef));
             if (!a || !b || Gone(a) || Gone(b)) return false;
-            // Reshaped over there (an end moved): made again with the new shape.
+            // Reshaped over there (an end moved). Do not remove an old wire
+            // through a stale key, or in response to an unusable spline.
+            if (!key.owner || key.ref < kDynamicFormIdStart) return true;
+            auto* spline = RE::TESForm::GetFormByID(m.baseFormId ? m.baseFormId : 0x1D971);
+            if (!spline || spline->GetFormType() != RE::ENUM_FORM_ID::kBNDS) return true;
             if (auto it = g_wireByKey.find(key); it != g_wireByKey.end()) {
+                if (!RemovalTarget(key, true)) return false;
+                CancelRemoval(key, true);
                 RemoveWire(it->second);
                 g_wires.erase(it->second);
                 g_wireByKey.erase(it);
@@ -845,13 +1022,7 @@ namespace F4MP::Workshop
 
     void OnWireRemoved(const CoopWireRemovedMsg& m)
     {
-        const Key key{ m.ownerKey, m.wireRefFormId };
-        uint32_t fid = 0;
-        if (auto it = g_wireByKey.find(key); it != g_wireByKey.end()) { fid = it->second; g_wireByKey.erase(it); }
-        if (!fid) return;
-        g_wires.erase(fid);
-        RemoveWire(fid);
-        REX::INFO("[Workshop] player {} scrapped wire {:#x}", m.senderId, fid);
+        QueueRemoval(m.senderId, { m.ownerKey, m.wireRefFormId }, true);
     }
 
     bool AssignWorker(RE::Actor* a_npc, RE::TESObjectREFR* a_obj)
@@ -915,6 +1086,7 @@ namespace F4MP::Workshop
         const uint32_t fid = LocalFor(m.ownerId, m.ownerRefFormId);
         auto it = g_tracked.find(fid);
         if (!fid || it == g_tracked.end()) return;
+        CancelRemoval(it->second.key, false);
         const RE::NiPoint3 p{ m.x, m.y, m.z }, a{ m.ax, m.ay, m.az };
         PlaceExactly(fid, p, a);
         it->second.pos = p;
@@ -924,17 +1096,7 @@ namespace F4MP::Workshop
 
     void OnRemoved(const CoopBuildRemovedMsg& m)
     {
-        if (!m.ownerId) return;
-        const uint32_t fid = LocalFor(m.ownerId, m.ownerRefFormId);
-        auto it = g_tracked.find(fid);
-        if (!fid || it == g_tracked.end()) return;
-        g_byKey.erase(it->second.key);
-        g_tracked.erase(it);
-        if (auto* ref = Lookup<RE::TESObjectREFR>(fid); ref && !Gone(ref)) {
-            ref->Disable();
-            ref->SetDelete(true);
-        }
-        REX::INFO("[Workshop] player {} scrapped {:#x}", m.senderId, fid);
+        QueueRemoval(m.senderId, { m.ownerId, m.ownerRefFormId }, false);
     }
 
     // The scripts attached to a reference (not the plain ObjectReference type): a quest's button, switch or lever
@@ -1048,7 +1210,7 @@ namespace F4MP::Workshop
         {
             auto* body = BodyOf(pid);
             auto* furn = Lookup<RE::TESObjectREFR>(s.furn);
-            if (!body || !furn || Gone(furn) || !furn->Get3D()) return;
+            if (!body || !furn || Gone(furn) || !furn->Get3D() || Activity::IsPowerArmorFrame(furn)) return;
             if (Activity::SeatOf(body) == furn) {
                 if (!s.onIt) REX::INFO("[Furniture] body of player {} is on {:#x} (marker {})", pid, s.furn, s.marker);
                 s.onIt = true;
@@ -1079,7 +1241,7 @@ namespace F4MP::Workshop
     bool SeatKey(RE::TESObjectREFR* furn, uint32_t& owner, uint32_t& ref)
     {
         owner = ref = 0;
-        if (!furn) return false;
+        if (!furn || Activity::IsPowerArmorFrame(furn)) return false;
         if (BuildKey(furn, owner, ref)) return true;
         if (furn->GetFormID() < kDynamicFormIdStart) { ref = furn->GetFormID(); return true; }   // a plugin chair/bed/workbench
         return false;
@@ -1124,7 +1286,7 @@ namespace F4MP::Workshop
         }
         if (fid) {
             auto* furn = Lookup<RE::TESObjectREFR>(fid);
-            if (!furn || Gone(furn)) return;
+            if (!furn || Gone(furn) || Activity::IsPowerArmorFrame(furn)) return;
             BodySeat s{};
             s.furn = fid;
             s.marker = m.marker;
@@ -1136,21 +1298,41 @@ namespace F4MP::Workshop
 
     bool BodySeated(uint32_t playerId) { return g_bodySeat.contains(playerId); }
 
-    // Disconnected: session state only. Shared builds stay linked - they belong to the save.
-    void Reset()
+    // These queues refer to the previous session's player IDs and local forms.
+    // A revert must never unhide or apply an edit to the incoming save.
+    static void ClearSessionState()
     {
-        UnhideAll("disconnected");
+        g_openBench = 0;
+        g_activeBench = 0;
+        g_observed.clear();
+        g_removals.clear();
         g_bodySeat.clear();
         g_mySeat = {};
         g_mySeatSent = {};
         g_toPlace.clear();
         g_worldReqSent = false;
         g_connectedAt = {};
+        g_lastWorldReqAt = {};
         g_pending.clear();
+        std::erase_if(g_byKey, [](const auto& entry) { return entry.second == 0; });
+        g_verify.clear();
         g_wireRetry.clear();
+        g_workOwner.clear();
+        g_jobPending.clear();
+        g_jobSent.clear();
+        g_pluginPresent.clear();
+        g_remoteScrapped.clear();
+        g_scrapRetry.clear();
         g_carried = 0;
         g_remoteHeld.clear();
         g_menuWasOpen = false;
+    }
+
+    // Disconnected: session state only. Shared builds stay linked to this save.
+    void Reset()
+    {
+        UnhideAll("disconnected");
+        ClearSessionState();
     }
 
     // ---------- co-save: shared builds stay linked across restarts ----------
@@ -1320,7 +1502,9 @@ namespace F4MP::Workshop
             g_hidden.clear();
             g_tracked.clear();
             g_byKey.clear();
-            g_pending.clear();
+            g_wireByKey.clear();
+            g_wires.clear();
+            ClearSessionState();
         }
 
         void OnLoad(const F4SE::SerializationInterface* a_intfc)

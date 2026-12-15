@@ -57,6 +57,7 @@ namespace F4MP::Workshop
     uint32_t LocalBuild(uint32_t owner, uint32_t key);
     // Hide one of our references while connected (an NPC the host's world doesn't have here).
     void HideRef(RE::TESObjectREFR* ref);   // kPostLoadGame: show what a save made while connected had hidden
+    void RegisterWorkshopEvents();   // once at game data ready
     void RegisterSerialization();   // once, at plugin load: build links in the co-save
     // Power wires and settlers' jobs, made in workshop mode (scanned with the builds): the same here as in the
     // builder's game. A wire is made like the workshop does (ends connected, the game's shape copied, rebuilt).

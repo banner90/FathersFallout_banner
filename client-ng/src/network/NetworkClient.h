@@ -433,8 +433,8 @@ struct CoopVoiceMsg {
 };
 constexpr uint8_t kVoiceEnd = 2;
 
-// Power armor: in it (frame + pieces) or out. The pieces are also in CoopEquipmentMsg, but a body wearing
-// them as plain armor looked broken: it gets a frame of its own instead.
+// Protocol 17 power armor status. The receiving client does not create a usable
+// frame for a remote body or equip its power armor pieces as ordinary clothing.
 struct CoopPowerArmorMsg {
     uint32_t senderId;
     uint8_t  inArmor;

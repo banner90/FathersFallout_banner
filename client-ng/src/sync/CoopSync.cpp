@@ -279,6 +279,7 @@ namespace F4MP::Coop
             uint8_t count = 0;
             CoopModEntry mods[kMaxItemMods]{};
             bool explicitlyEmpty = false;
+            bool keepClothing = false;   // a PA-only snapshot doesn't describe ordinary clothing
             Clock::time_point receivedAt{};
         };
         constexpr auto kOutfitPeriod = std::chrono::seconds(5);
@@ -286,6 +287,7 @@ namespace F4MP::Coop
         Clock::time_point g_joinOutfitRetry{};
         struct BodyVis {
             bool waitingForOutfit = false, pendingClothing = false, no3D = false;
+            bool keptClothing = false;
             Clock::time_point no3DSince{}, lastLog{}, lastFadeLog{}, shownAt{}, nextVerify{};
         };
         std::unordered_map<uint32_t, BodyVis> g_bodyVis;
@@ -407,6 +409,8 @@ namespace F4MP::Coop
                 const auto modKey = ModKey(wm.weapon, wm.mods, wm.count);
                 auto applied = g_appliedEquip.find(bodyId);
                 const bool modsChanged = g_appliedMods[bodyId] != modKey;
+                auto& keptClothing = g_bodyVis[bodyId].keptClothing;
+                const bool replaceKept = keptClothing && !wm.keepClothing;
 
                 // A rebuild (clothing off) can leave the body wearing less than it was given: the
                 // guest took off a jumpsuit and the body had nothing on at all, then only the jumpsuit when it went
@@ -457,7 +461,7 @@ namespace F4MP::Coop
                         continue;
                     }
                 }
-                if (applied != g_appliedEquip.end() && applied->second == want->second && !modsChanged) continue;
+                if (!replaceKept && applied != g_appliedEquip.end() && applied->second == want->second && !modsChanged) continue;
                 if (applied != g_appliedEquip.end()) {   // the first outfit goes on at once
                     const auto now = Clock::now();
                     if (now - g_wantChangedAt[pid] < kEquipSettle || now - g_equipAppliedAt[bodyId] < kEquipMinGap) continue;
@@ -476,21 +480,30 @@ namespace F4MP::Coop
                 // the body kept wearing its model until the next change (the host
                 // stripped, the guest still saw the jumpsuit). A 3D rebuild shows what's really worn.
                 bool armorRemoved = false;
-                if (applied == g_appliedEquip.end()) {
+                auto keep = [&](RE::TESBoundObject* obj) {
+                    if (!wm.keepClothing || obj->GetFormType() != RE::ENUM_FORM_ID::kARMO || IsPowerArmorItem(obj)) return false;
+                    keptClothing = true;
+                    return true;
+                };
+                // PA hid the ordinary outfit from the snapshot. Once a real outfit (even an
+                // explicit empty one) arrives, include those skipped items in the cleanup.
+                if (applied == g_appliedEquip.end() || replaceKept) {
+                    keptClothing = false;
                     // First time: the body is a copy of the local player and wears the local
                     // player's outfit. Strip every weapon/armor it shouldn't have; taking an
                     // item out of the inventory also unequips it.
                     for (auto& [fid, n] : CollectContents(body)) {
                         auto* obj = LookupForm<RE::TESBoundObject>(fid);
-                        if (!obj || wanted(fid)) continue;
+                        if (!obj || wanted(fid) || keep(obj)) continue;
                         const auto type = obj->GetFormType();
                         if (type == RE::ENUM_FORM_ID::kWEAP || type == RE::ENUM_FORM_ID::kARMO) RemoveItems(body, obj, n);
+                        if (replaceKept && type == RE::ENUM_FORM_ID::kARMO && n > 0) armorRemoved = true;
                     }
                 } else {
                     for (uint32_t fid : applied->second) {
                         if (wanted(fid)) continue;
                         auto* obj = LookupForm<RE::TESBoundObject>(fid);
-                        if (!obj) continue;
+                        if (!obj || keep(obj)) continue;
                         const auto n = static_cast<int32_t>(body->GetInventoryObjectCount(obj));
                         if (n > 0) RemoveItems(body, obj, n);
                         if (obj->GetFormType() == RE::ENUM_FORM_ID::kARMO) armorRemoved = true;
@@ -561,7 +574,17 @@ namespace F4MP::Coop
         // ---------- combat ----------
 
         // Client: driven NPC (local FormID) -> its owner and its FormID in the owner's game.
-        struct NpcOwner { uint32_t ownerId; uint32_t formId; Clock::time_point at; };
+        struct NpcOwner {
+            uint32_t ownerId;
+            uint32_t formId;
+            Clock::time_point at;
+            RE::ObjectRefHandle handle{};
+
+            bool Matches(RE::Actor* actor, uint32_t owner, uint32_t source) const
+            {
+                return ownerId == owner && formId == source && handle.get().get() == actor;
+            }
+        };
         std::unordered_map<uint32_t, NpcOwner> g_npcOwners;
         // When our side last hit each copy (local FormID): its death here is ours to report (burning, see ApplyNpcHealth).
         std::unordered_map<uint32_t, Clock::time_point> g_ourHitAt;
@@ -830,11 +853,50 @@ namespace F4MP::Coop
             return k;
         }
 
-        struct SentWorn { std::vector<uint32_t> key; Clock::time_point at; };
+        struct SentWorn { std::vector<uint32_t> key; Clock::time_point at; RE::ObjectRefHandle handle{}; };
         std::unordered_map<uint32_t, SentWorn> g_npcWornSent;                   // owner: our FormID -> last sent
         std::unordered_map<uint64_t, Worn> g_npcWornWant;                       // mirror: (owner, owner FormID) -> latest
         std::unordered_map<uint32_t, std::vector<uint32_t>> g_npcWornApplied;   // mirror: local FormID -> applied key
         std::unordered_map<uint32_t, Clock::time_point> g_npcRedrawAt;          // mirror: weapon swapped, draw it again after
+
+        Clock::time_point g_referencesSince{};
+
+        void ResetReferenceCaches()
+        {
+            // A packet already queued during loading belongs to the old set of references.
+            g_referencesSince = Clock::now();
+            g_npcWornSent.clear();
+            g_npcWornWant.clear();
+            g_npcWornApplied.clear();
+            g_npcRedrawAt.clear();
+        }
+
+        uint64_t NpcEquipmentKey(uint32_t owner, uint32_t source)
+        {
+            return (static_cast<uint64_t>(owner) << 32) | source;
+        }
+
+        void ForgetNpcEquipment(uint32_t local)
+        {
+            // Read the old source before the hit route is removed or rebound.
+            if (auto it = g_npcOwners.find(local); it != g_npcOwners.end())
+                g_npcWornWant.erase(NpcEquipmentKey(it->second.ownerId, it->second.formId));
+            g_npcWornSent.erase(local);
+            g_npcWornApplied.erase(local);
+            g_npcRedrawAt.erase(local);
+        }
+
+        void TrackNpcOwner(RE::Actor* actor, uint32_t owner, uint32_t source)
+        {
+            const uint32_t local = actor->GetFormID();
+            auto it = g_npcOwners.find(local);
+            if (it != g_npcOwners.end() && it->second.Matches(actor, owner, source)) {
+                it->second.at = Clock::now();
+                return;
+            }
+            ForgetNpcEquipment(local);
+            g_npcOwners[local] = { owner, source, Clock::now(), actor->GetHandle() };
+        }
 
         // Owner side, once a second: every NPC our game runs, sent when it changes and every 10 s (late
         // joiners, freshly spawned copies).
@@ -865,10 +927,11 @@ namespace F4MP::Coop
                 const Worn w = ReadWorn(a);
                 auto key = WornKey(w);
                 auto& last = g_npcWornSent[a->GetFormID()];
-                if (last.key == key && now - last.at < std::chrono::seconds(10)) continue;
-                if (last.key != key)
+                const bool unchanged = last.handle.get().get() == a && last.key == key;
+                if (unchanged && now - last.at < std::chrono::seconds(10)) continue;
+                if (!unchanged)
                     REX::INFO("[NpcGear] our NPC {:#x}: weapon {:08X} ({} mods), {} items sent", a->GetFormID(), w.weapon, w.numMods, w.forms.size());
-                last = { std::move(key), now };
+                last = { std::move(key), now, a->GetHandle() };
                 CoopNpcEquipmentMsg msg{};
                 msg.npcFormId = a->GetFormID();
                 msg.count = static_cast<uint8_t>(std::min<size_t>(w.forms.size(), std::size(msg.forms)));
@@ -890,7 +953,7 @@ namespace F4MP::Coop
             w.weapon = m.weaponFormId;
             w.numMods = std::min<uint8_t>(m.numWeaponMods, static_cast<uint8_t>(kMaxItemMods));
             std::copy_n(m.weaponMods, w.numMods, w.mods);
-            g_npcWornWant[(static_cast<uint64_t>(m.senderId) << 32) | m.npcFormId] = std::move(w);
+            g_npcWornWant[NpcEquipmentKey(m.senderId, m.npcFormId)] = std::move(w);
         }
 
         // Mirror side: dress and arm our copy as its owner's is (a few NPCs per tick: equipping rebuilds models).
@@ -907,7 +970,7 @@ namespace F4MP::Coop
                 if (!a || !a->Get3D() || a->IsDead(false) || Authority::IOwn(a)) continue;
                 const uint32_t local = a->GetFormID();
                 auto o = g_npcOwners.find(local);   // only while mirrored (driven by NpcsSync)
-                if (o == g_npcOwners.end() || o->second.ownerId != owner || now - o->second.at > std::chrono::seconds(2)) continue;
+                if (o == g_npcOwners.end() || !o->second.Matches(a, owner, fid) || now - o->second.at > std::chrono::seconds(2)) continue;
                 auto wantKey = WornKey(want);
                 auto& applied = g_npcWornApplied[local];
                 if (applied == wantKey) continue;
@@ -2176,6 +2239,7 @@ namespace F4MP::Coop
                 auto* target = e.objectActivated.get();
                 auto* by = e.actionRef.get();
                 if (!target || !by || by->GetFormID() != kPlayerRefId) return RE::BSEventNotifyControl::kContinue;
+                Activity::NoteFrameActivation(target);
                 if (g_settings.building && !g_hostMismatch) Workshop::OnLocalActivate(target);
                 if (g_settings.items && !g_hostMismatch) WatchLock(target);
                 if (IsDoorRef(target)) g_doorsUsed[target->GetFormID()] = Clock::now();
@@ -2642,8 +2706,37 @@ namespace F4MP::Coop
             return true;
         }
 
+        // Loading can keep the connection alive. The network inbox can still
+        // contain edits to the previous save after the local queues were reset.
+        // Leave hello, load order, world requests and unrelated traffic alone.
+        bool StaleReferenceMessage(MessageType type, Clock::time_point receivedAt)
+        {
+            if (receivedAt >= g_referencesSince) return false;
+            switch (type) {
+            case MessageType::CoopWorldSnapshot:
+            case MessageType::CoopRefsHidden:
+            case MessageType::CoopBuildPlaced:
+            case MessageType::CoopBuildMoved:
+            case MessageType::CoopBuildRemoved:
+            case MessageType::CoopWirePlaced:
+            case MessageType::CoopWireRemoved:
+            case MessageType::CoopWorkerAssigned:
+            case MessageType::CoopRefActivated:
+            case MessageType::CoopPropMoved:
+            case MessageType::CoopFurniture:
+            case MessageType::CoopNpcActivity:
+            case MessageType::CoopPowerArmor:
+            case MessageType::CoopEquipment:
+            case MessageType::CoopNpcEquipment:
+                return true;
+            default:
+                return false;
+            }
+        }
+
         void Dispatch(CoopInboxItem& item)
         {
+            if (StaleReferenceMessage(item.type, item.receivedAt)) return;
             if (!Sanitize(item)) {
                 static uint32_t s_dropped = 0;
                 if (++s_dropped <= 20 || s_dropped % 1000 == 0)
@@ -2713,9 +2806,13 @@ namespace F4MP::Coop
                     const auto oldForms = want;
                     const auto oldKey = ModKey(wm.weapon, wm.mods, wm.count);
                     want.assign(m->forms, m->forms + n);
-                    // Power armor pieces (and the frame item) worn as plain armor drew a broken body (a report):
-                    // the body gets a frame of its own with them on it (sync/Activity, CoopPowerArmor).
-                    std::erase_if(want, [](uint32_t f) { return IsPowerArmorItem(LookupForm<RE::TESForm>(f)); });
+                    // The remote body has no usable frame. A packet listing only PA and
+                    // weapons is not a request to strip its ordinary clothes.
+                    const auto removed = std::erase_if(want, [](uint32_t f) { return IsPowerArmorItem(LookupForm<RE::TESForm>(f)); });
+                    wm.keepClothing = removed && std::none_of(want.begin(), want.end(), [](uint32_t f) {
+                        auto* obj = LookupForm<RE::TESForm>(f);
+                        return obj && obj->GetFormType() == RE::ENUM_FORM_ID::kARMO;
+                    });
                     wm.weapon = m->weaponFormId;
                     wm.count = std::min<uint8_t>(m->numWeaponMods, static_cast<uint8_t>(kMaxItemMods));
                     std::copy_n(m->weaponMods, wm.count, wm.mods);
@@ -3034,6 +3131,8 @@ namespace F4MP::Coop
     void OnGameLoaded()
     {
         ResetBodyEquipment();
+        ResetReferenceCaches();
+        Activity::OnGameLoaded();
         NpcLife::Clear(true);
         DynamicActors::OnGameLoaded();
         g_npcOwners.clear();
@@ -3048,10 +3147,7 @@ namespace F4MP::Coop
         LoadOrder::Reset();
         WorldPause::SetRealTimeVats(false);   // single player again: VATS as the game made it
         ResetBodyEquipment();
-        g_npcWornSent.clear();
-        g_npcWornWant.clear();
-        g_npcWornApplied.clear();
-        g_npcRedrawAt.clear();
+        ResetReferenceCaches();
         g_reportedStacks.clear();
         g_animRetry.clear();
         NpcLife::Clear(false);
@@ -3163,13 +3259,16 @@ namespace F4MP::Coop
         auto it = g_npcRedrawAt.find(localFormId);
         if (it == g_npcRedrawAt.end() || Clock::now() < it->second) return false;
         g_npcRedrawAt.erase(it);
-        return true;
+        auto owner = g_npcOwners.find(localFormId);
+        auto* actor = LookupForm<RE::Actor>(localFormId);
+        return actor && owner != g_npcOwners.end() && owner->second.handle.get().get() == actor;
     }
 
     void MarkOurHit(uint32_t localFormId) { g_ourHitAt[localFormId] = Clock::now(); }
 
     void ReleaseNpcMirror(uint32_t localFid)
     {
+        ForgetNpcEquipment(localFid);
         g_npcOwners.erase(localFid);
         g_ourHitAt.erase(localFid);
         g_deathReported.erase(localFid);
@@ -3182,7 +3281,7 @@ namespace F4MP::Coop
         const float cur = actor->GetActorValue(*hp);
         const uint32_t local = actor->GetFormID();
 
-        g_npcOwners[local] = { ownerId, formId, Clock::now() };   // our hits on it go to the owner (HitSink)
+        TrackNpcOwner(actor, ownerId, formId);   // our hits on it go to the owner (HitSink)
 
         if (static_cast<RE::ACTOR_LIFE_STATE>(actor->lifeState) == RE::ACTOR_LIFE_STATE::kDead) {
             // Dead here, alive in its owner's game. Hits are forwarded one by one, but burning, poison and bleeding

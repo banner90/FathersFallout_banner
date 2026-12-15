@@ -176,6 +176,7 @@ template<class T>T* LookupForm(unsigned fid){return RE::TESForm::GetFormByID(fid
 std::unordered_map<unsigned,NpcOwner> g_npcOwners;
 std::unordered_map<unsigned,Clock::time_point> g_ourHitAt;
 std::unordered_map<unsigned,std::pair<Clock::time_point,int>> g_deathReported;
+void ForgetNpcEquipment(uint32_t) {}
 ''' + block(coop,'void ReleaseNpcMirror(')+r'''
 ''' + '\n'.join(block(coop,k) for k in ['bool IsMirroredNpc(', 'void OnPlayerDamage(', 'void OnNpcAnim('])+r'''
 bool stale(unsigned ms){

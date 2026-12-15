@@ -4,7 +4,6 @@
 
 #include "pch.h"
 #include "sync/Activity.h"
-#include "sync/Appearance.h"
 #include "sync/Authority.h"
 #include "sync/CoopSync.h"
 #include "sync/DynamicActors.h"
@@ -28,10 +27,6 @@ namespace F4MP::Activity
     namespace
     {
         constexpr uint32_t kRuntimeIdStart = 0xFF000000;
-        // The frame a body gets when its player wears power armor: the plain frame without a fusion core
-        // (PowerArmorFrameFurnitureNoCore), the player's own pieces go on it.
-        constexpr uint32_t kBodyFrameBase = 0x0002079E;
-
         template <class T>
         T* Lookup(uint32_t a_fid)
         {
@@ -104,19 +99,19 @@ namespace F4MP::Activity
         };
         std::unordered_map<uint32_t, Want> g_want;   // local FormID -> wanted
 
-        // ---- power armor: ours and the bodies' ----
-        struct Armor { bool in = false; std::vector<uint32_t> pieces; Clock::time_point at{}; };
+        // Power armor is status only. Never create furniture for a remote body:
+        // the engine can let the local player start using it before a script blocks activation.
+        struct Armor { bool in = false; std::vector<uint32_t> pieces; };
         Armor g_myArmor;
         Clock::time_point g_myArmorSent{};
-        std::unordered_map<uint32_t, Armor> g_wantArmor;   // playerId -> its player's power armor
-        struct BodyFrame { uint32_t body = 0; uint32_t frame = 0; int tries = 0; Clock::time_point nextTry{}; bool in = false;
-                           Clock::time_point exitAt{}; };
-        std::unordered_map<uint32_t, BodyFrame> g_bodyFrame;   // playerId -> the frame we gave its body
-        // Frames left standing where a body got out (like the real one its player left, with its pieces on):
-        // removed when that player gets into power armor again (they took it back) or after a while.
-        struct LeftFrame { uint32_t pid = 0, frame = 0; Clock::time_point until{}; };
-        std::vector<LeftFrame> g_leftFrames;
-        std::unordered_map<uint32_t, std::vector<uint32_t>> g_lastPieces;   // playerId -> pieces worn last time in
+        std::unordered_map<uint32_t, Armor> g_reportedArmor;  // diagnostics only
+
+        struct FrameStatus {
+            uint32_t occupied = 0, current = 0, interaction = 0;
+            bool in = false;
+            bool operator==(const FrameStatus&) const = default;
+        };
+        FrameStatus g_localFrame;
 
         RE::BGSKeyword* ArmorKeyword() { return RE::PowerArmor::GetArmorKeyword(); }
 
@@ -127,21 +122,39 @@ namespace F4MP::Activity
             return armo && kw && static_cast<RE::BGSKeywordForm*>(armo)->HasKeyword(kw);
         }
 
-        RE::Actor* BodyOf(uint32_t a_pid)
+        // Sample the player's actual furniture handles while they are valid. Keep
+        // only numbers for diagnostics; never look an old frame up by FormID.
+        void ObserveLocalFrame(RE::PlayerCharacter* player, bool in)
         {
-            for (auto& [pid, fid] : GetBodies())
-                if (pid == a_pid) return Lookup<RE::Actor>(fid);
-            return nullptr;
+            auto* proc = player->currentProcess;
+            auto* mh = proc ? proc->middleHigh : nullptr;
+            auto occupied = proc ? proc->GetOccupiedFurniture().get() : RE::NiPointer<RE::TESObjectREFR>{};
+            auto current = mh ? mh->currentFurniture.get() : RE::NiPointer<RE::TESObjectREFR>{};
+            FrameStatus now{};
+            if (IsPowerArmorFrame(occupied.get())) now.occupied = occupied->GetFormID();
+            if (IsPowerArmorFrame(current.get())) now.current = current->GetFormID();
+            now.in = in;
+            if (in || now.occupied || now.current) now.interaction = static_cast<uint32_t>(player->interactingState);
+            if (now == g_localFrame) return;
+            REX::INFO("[Activity] local power armor in={} occupied={:08X} current={:08X} interacting={}",
+                now.in, now.occupied, now.current, now.interaction);
+            g_localFrame = now;
         }
+    }
 
-        void DeleteRef(uint32_t a_fid)
-        {
-            if (auto* r = Lookup<RE::TESObjectREFR>(a_fid)) {
-                r->Disable();
-                r->SetWantsDelete(true);
-                r->MarkAsDeleted();
-            }
-        }
+    bool IsPowerArmorFrame(RE::TESObjectREFR* ref)
+    {
+        constexpr uint32_t kFurnitureTypePowerArmor = 0x0003430B;  // Fallout4.esm
+        auto* base = ref ? ref->GetObjectReference() : nullptr;
+        auto* furn = base ? base->As<RE::TESFurniture>() : nullptr;
+        return furn && furn->HasKeywordID(kFurnitureTypePowerArmor);
+    }
+
+    void NoteFrameActivation(RE::TESObjectREFR* target)
+    {
+        if (IsPowerArmorFrame(target))
+            REX::INFO("[Activity] local power armor activation ref={:08X} base={:08X}",
+                target->GetFormID(), target->GetObjectReference()->GetFormID());
     }
 
     // ================= seats =================
@@ -157,8 +170,10 @@ namespace F4MP::Activity
 
     bool Seat(RE::Actor* a_actor, RE::TESObjectREFR* a_furniture, uint32_t a_marker)
     {
-        if (!a_actor || !a_furniture) return false;
+        // Never treat an armor frame as an ordinary chair, even for an older peer.
+        if (!a_actor || !a_furniture || IsPowerArmorFrame(a_furniture)) return false;
         auto* cur = SeatOf(a_actor);
+        if (IsPowerArmorFrame(cur) || RE::PowerArmor::ActorInPowerArmor(*a_actor)) return false;
         if (cur == a_furniture) return true;
         if (cur) a_actor->StopInteractingQuick(false, false, true);   // on another one: off it first
         return a_actor->PutActorInChairBedQuick(a_furniture, a_marker);
@@ -166,7 +181,9 @@ namespace F4MP::Activity
 
     void Unseat(RE::Actor* a_actor)
     {
-        if (a_actor && SeatOf(a_actor)) a_actor->StopInteractingQuick(false, true, true);
+        auto* seat = SeatOf(a_actor);
+        if (seat && !IsPowerArmorFrame(seat) && !RE::PowerArmor::ActorInPowerArmor(*a_actor))
+            a_actor->StopInteractingQuick(false, true, true);
     }
 
     bool PlayIdle(RE::Actor* a_actor, RE::TESIdleForm* a_idle)
@@ -215,7 +232,9 @@ namespace F4MP::Activity
                 if (fid >= kRuntimeIdStart && DynamicActors::IsMirrorCopy(fid)) continue;
                 Sent s{};
                 uint32_t marker = 0;
-                if (auto* furn = SeatOf(a, &marker); furn && Workshop::SeatKey(furn, s.seatOwner, s.seatRef)) s.marker = marker;
+                auto* furn = SeatOf(a, &marker);
+                if (IsPowerArmorFrame(furn)) continue;
+                if (furn && Workshop::SeatKey(furn, s.seatOwner, s.seatRef)) s.marker = marker;
                 // Idles outside furniture (a seat plays its own). Runtime idles don't exist elsewhere.
                 // The last one its game started counts until it walks off from where it started it, or for 30 s.
                 auto& last = g_sent[fid];
@@ -295,8 +314,10 @@ namespace F4MP::Activity
             const bool stale = now - w.at > std::chrono::seconds(12);
             const uint32_t wantSeat = stale ? 0 : w.seat;
             auto* cur = SeatOf(a);
+            if (IsPowerArmorFrame(cur)) { it = g_want.erase(it); continue; }
             if (wantSeat) {
                 auto* furn = Lookup<RE::TESObjectREFR>(wantSeat);
+                if (IsPowerArmorFrame(furn)) { it = g_want.erase(it); continue; }
                 if (furn && cur == furn) {
                     if (!w.seated) REX::INFO("[Activity] NPC {:#x} is on {:#x} like its owner's copy", local, wantSeat);
                     w.seated = wantSeat;
@@ -350,68 +371,13 @@ namespace F4MP::Activity
 
     // ================= power armor =================
 
-    bool EnterPowerArmor(RE::Actor* a_actor, uint32_t a_frameBase, const uint32_t* a_pieces, int a_count)
-    {
-        auto* base = Lookup<RE::TESBoundObject>(a_frameBase ? a_frameBase : kBodyFrameBase);
-        auto* dh = RE::TESDataHandler::GetSingleton();
-        auto* cell = a_actor ? a_actor->GetParentCell() : nullptr;
-        if (!a_actor || !base || !dh || !cell) return false;
-        RE::NEW_REFR_DATA data;
-        data.location = a_actor->GetPosition();
-        data.direction = { 0.0f, 0.0f, a_actor->GetHeading() };
-        data.object = base;
-        if (cell->IsInterior()) data.interior = cell;
-        else data.world = cell->worldSpace;
-        auto frame = dh->CreateReferenceAtLocation(data).get();
-        if (!frame) { REX::WARN("[Activity] power armor: no frame placed for {:#x}", a_actor->GetFormID()); return false; }
-        for (int i = 0; i < a_count; ++i)
-            if (auto* p = Lookup<RE::TESBoundObject>(a_pieces[i]))
-                frame->AddObjectToContainer(p, nullptr, 1, nullptr, RE::ITEM_REMOVE_REASON::kNone);
-        const bool ok = a_actor->PutActorInChairBedQuick(frame.get(), 0);
-        REX::INFO("[Activity] power armor: {:#x} into frame {:#x} ({} pieces) -> {} (in power armor now {})", a_actor->GetFormID(),
-            frame->GetFormID(), a_count, ok, RE::PowerArmor::ActorInPowerArmor(*a_actor));
-        for (auto& [pid, bf] : g_bodyFrame)
-            if (bf.body == a_actor->GetFormID()) bf.frame = frame->GetFormID();
-        return ok;
-    }
-
-    // The frame the body was in can't be shown again once the body is rebuilt (it stays as worn, hidden: the
-    // known issue "the empty frame isn't shown"). A fresh one goes where the body stood, with the pieces on it.
-    static uint32_t PlaceLeftFrame(RE::Actor* a_body, const std::vector<uint32_t>& a_pieces)
-    {
-        auto* base = Lookup<RE::TESBoundObject>(kBodyFrameBase);
-        auto* dh = RE::TESDataHandler::GetSingleton();
-        auto* cell = a_body ? a_body->GetParentCell() : nullptr;
-        if (!base || !dh || !cell) return 0;
-        RE::NEW_REFR_DATA data;
-        data.location = a_body->GetPosition();
-        data.direction = { 0.0f, 0.0f, a_body->GetHeading() };
-        data.object = base;
-        if (cell->IsInterior()) data.interior = cell;
-        else data.world = cell->worldSpace;
-        auto frame = dh->CreateReferenceAtLocation(data).get();
-        if (!frame) return 0;
-        for (auto fid : a_pieces)
-            if (auto* p = Lookup<RE::TESBoundObject>(fid))
-                frame->AddObjectToContainer(p, nullptr, 1, nullptr, RE::ITEM_REMOVE_REASON::kNone);
-        // Only to look at: getting in or taking its pieces would copy the other player's armor into our game.
-        DynamicActors::BlockActivationOf(frame.get());
-        return frame->GetFormID();
-    }
-
-    void ExitPowerArmor(RE::Actor* a_actor)
-    {
-        if (!a_actor) return;
-        a_actor->StopInteractingQuick(false, true, true);
-        REX::INFO("[Activity] power armor: {:#x} out (in power armor now {})", a_actor->GetFormID(), RE::PowerArmor::ActorInPowerArmor(*a_actor));
-    }
-
     static void SendPowerArmor()
     {
         auto* pl = RE::PlayerCharacter::GetSingleton();
         if (!pl) return;
         Armor now{};
         now.in = RE::PowerArmor::PlayerInPowerArmor();
+        ObserveLocalFrame(pl, now.in);
         if (now.in && pl->inventoryList) {
             for (auto& item : pl->inventoryList->data) {
                 if (!item.object || !IsPowerArmorPiece(item.object) || item.object->GetFormID() >= kRuntimeIdStart) continue;
@@ -423,7 +389,6 @@ namespace F4MP::Activity
         const auto t = Clock::now();
         const bool same = now.in == g_myArmor.in && now.pieces == g_myArmor.pieces;
         if (same && (!now.in || t - g_myArmorSent < std::chrono::seconds(5))) return;
-        if (same && !now.in) return;
         if (!same) REX::INFO("[Activity] we're {} power armor ({} pieces): sent", now.in ? "in" : "out of", now.pieces.size());
         g_myArmor = now;
         g_myArmorSent = t;
@@ -437,79 +402,21 @@ namespace F4MP::Activity
     void OnPowerArmor(const CoopPowerArmorMsg& m)
     {
         if (m.senderId == Authority::MyId()) return;
-        auto& w = g_wantArmor[m.senderId];
-        std::vector<uint32_t> pieces(m.pieces, m.pieces + std::min<uint8_t>(m.count, static_cast<uint8_t>(std::size(m.pieces))));
-        std::erase(pieces, 0u);
-        if (w.in != (m.inArmor != 0) || w.pieces != pieces)
-            REX::INFO("[Activity] player {} is {} power armor ({} pieces)", m.senderId, m.inArmor ? "in" : "out of", pieces.size());
-        if (m.inArmor && !pieces.empty()) g_lastPieces[m.senderId] = pieces;
-        w.in = m.inArmor != 0;
-        w.pieces = std::move(pieces);
-        w.at = Clock::now();
-    }
-
-    static void ApplyPowerArmor()
-    {
-        const auto now = Clock::now();
-        for (auto& [pid, want] : g_wantArmor) {
-            auto* body = BodyOf(pid);
-            auto& bf = g_bodyFrame[pid];
-            if (!body || !body->Get3D()) continue;
-            if (bf.body != body->GetFormID()) {
-                // A new body (respawned, rebuilt): the old one's frame goes with it.
-                if (bf.frame) DeleteRef(bf.frame);
-                bf = BodyFrame{};
-                bf.body = body->GetFormID();
-            }
-            const bool in = RE::PowerArmor::ActorInPowerArmor(*body);
-            if (want.in && !in) {
-                // Back in: the frame they left here is the one they took.
-                std::erase_if(g_leftFrames, [&](const LeftFrame& f) {
-                    if (f.pid != pid) return false;
-                    DeleteRef(f.frame);
-                    return true;
-                });
-                if (bf.tries >= 4 || now < bf.nextTry) continue;
-                ++bf.tries;
-                bf.nextTry = now + std::chrono::seconds(2);
-                if (bf.frame) { DeleteRef(bf.frame); bf.frame = 0; }
-                EnterPowerArmor(body, kBodyFrameBase, want.pieces.data(), static_cast<int>(want.pieces.size()));
-            } else if (!want.in && in) {
-                // Getting out: the engine's quick exit doesn't leave power armor (testing: still in after 100
-                // tries), so the body is rebuilt fresh, out of it, and the frame stays where it stood.
-                if (bf.exitAt == Clock::time_point{}) {
-                    bf.exitAt = now;
-                    ExitPowerArmor(body);
-                } else if (now - bf.exitAt > std::chrono::milliseconds(500)) {
-                    if (bf.frame) DeleteRef(bf.frame);
-                    bf.frame = 0;
-                    if (const uint32_t left = PlaceLeftFrame(body, g_lastPieces[pid])) {
-                        g_leftFrames.push_back({ pid, left, now + std::chrono::minutes(15) });
-                        if (g_leftFrames.size() > 8) { DeleteRef(g_leftFrames.front().frame); g_leftFrames.erase(g_leftFrames.begin()); }
-                        REX::INFO("[Activity] player {}: frame {:#x} left standing ({} pieces)", pid, left, g_lastPieces[pid].size());
-                    }
-                    bf.exitAt = {};
-                    Appearance::RequestRespawn(pid);
-                    REX::INFO("[Activity] player {} got out of power armor: body rebuilt, frame left standing", pid);
-                }
-                bf.tries = 0;
-            } else if (want.in && in) {
-                bf.tries = 0;
-            }
-            bf.in = RE::PowerArmor::ActorInPowerArmor(*body);
-            if (!want.in && !bf.in) bf.exitAt = {};
+        // Keep protocol 17 intact. A peer in armor is still represented by its
+        // ordinary body. Rendering or dropping a usable frame here risks taking
+        // over a local interaction and duplicating or deleting the player's gear.
+        if (!m.inArmor) {
+            if (g_reportedArmor.erase(m.senderId))
+                REX::INFO("[Activity] player {} is out of power armor (status only)", m.senderId);
+            return;
         }
-        std::erase_if(g_leftFrames, [&](const LeftFrame& f) {
-            if (now < f.until) return false;
-            DeleteRef(f.frame);
-            return true;
-        });
-    }
-
-    bool BodyInPowerArmor(uint32_t a_pid)
-    {
-        auto it = g_bodyFrame.find(a_pid);
-        return it != g_bodyFrame.end() && it->second.in;
+        std::vector<uint32_t> pieces(m.pieces, m.pieces + std::min<size_t>(m.count, std::size(m.pieces)));
+        std::erase(pieces, 0u);
+        auto& last = g_reportedArmor[m.senderId];
+        if (last.in && last.pieces == pieces) return;
+        last = { true, std::move(pieces) };
+        REX::INFO("[Activity] player {} is in power armor ({} pieces, status only, no local frame)",
+            m.senderId, last.pieces.size());
     }
 
     // ================= tick =================
@@ -523,10 +430,7 @@ namespace F4MP::Activity
             if (s_tick % 3 == 0) SendNpcActivity();   // ~3/s
             ApplyNpcActivity();
         }
-        if (settings.equipment) {
-            SendPowerArmor();
-            ApplyPowerArmor();
-        }
+        if (settings.equipment) SendPowerArmor();
     }
 
     void InstallHooks() { InstallIdleHook(); }
@@ -537,11 +441,16 @@ namespace F4MP::Activity
         g_want.clear();
         g_myArmor = {};
         g_myArmorSent = {};
-        g_wantArmor.clear();
-        for (auto& [pid, bf] : g_bodyFrame)
-            if (bf.frame) DeleteRef(bf.frame);
-        g_bodyFrame.clear();
-        for (auto& f : g_leftFrames) DeleteRef(f.frame);
-        g_leftFrames.clear();
+        g_reportedArmor.clear();
+        g_localFrame = {};
+    }
+
+    void OnGameLoaded()
+    {
+        // A load need not disconnect first. Never touch references inherited
+        // from an earlier build or resolve handles from the previous world.
+        Reset();
+        std::lock_guard l(g_playedLock);
+        g_played.clear();
     }
 }

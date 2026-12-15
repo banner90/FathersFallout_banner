@@ -14,30 +14,28 @@ namespace Network { struct CoopNpcActivityMsg; struct CoopPowerArmorMsg; }
 // - NPCs: the game that runs one sends its seat and idle (CoopNpcActivity); copies elsewhere are put
 //   on the same seat / play the same idle. A copy used to stand on the seat doing nothing (
 //   an NPC cooking at a campfire on the host stood through the seat on the guest's laptop).
-// - Player bodies: put on their player's seat (CoopFurniture) and into a frame of their own when their
-//   player wears power armor (CoopPowerArmor). Main thread only.
+// - Player bodies: ordinary seats via CoopFurniture. CoopPowerArmor reports status only.
+//   The client never creates a remote frame. Main thread only.
 namespace F4MP::Activity
 {
     void InstallHooks();   // at plugin load: idles the game starts (what an NPC plays is sent from them)
     void Tick();   // ~10/s while connected
     void OnNpcActivity(const Network::CoopNpcActivityMsg& m);
     void OnPowerArmor(const Network::CoopPowerArmorMsg& m);
-    void Reset();  // disconnected / loading a save
+    void Reset();  // disconnected / before a save or travel
+    void OnGameLoaded();
+    bool IsPowerArmorFrame(RE::TESObjectREFR* a_ref);
+    void NoteFrameActivation(RE::TESObjectREFR* a_target);
 
     // A mirrored NPC (local FormID) sits/lies/works on furniture as its owner's copy does: leave its
     // position and walk animation alone.
     bool MirrorSeated(uint32_t a_localFormId);
-    // A player's body is in power armor here (its gait/locomotion events are the frame's own).
-    bool BodyInPowerArmor(uint32_t a_playerId);
-
     // Seat an actor at once on a furniture marker (true when it's on it). Unseat: get up at once.
     bool Seat(RE::Actor* a_actor, RE::TESObjectREFR* a_furniture, uint32_t a_marker);
     void Unseat(RE::Actor* a_actor);
     RE::TESObjectREFR* SeatOf(RE::Actor* a_actor, uint32_t* a_marker = nullptr);
 
-    // Bridge test helpers (f4mp:act ...): log what an actor is doing; seat it; play an idle; power armor.
+    // Bridge test helpers (f4mp:act ...): log what an actor is doing; seat it; play an idle.
     void Describe(RE::Actor* a_actor);
     bool PlayIdle(RE::Actor* a_actor, RE::TESIdleForm* a_idle);
-    bool EnterPowerArmor(RE::Actor* a_actor, uint32_t a_frameBase, const uint32_t* a_pieces, int a_count);
-    void ExitPowerArmor(RE::Actor* a_actor);
 }

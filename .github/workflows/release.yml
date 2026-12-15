@@ -62,6 +62,10 @@ jobs:
         run: python -B tests/check_body_reveal.py
       - name: Check settlement actor and workshop build separation
         run: python -B tests/check_workshop.py
+      - name: Check remote power armor handling
+        run: python -B tests/check_power_armor.py
+      - name: Check NPC equipment across saves and identity changes
+        run: python -B tests/check_npc_gear_reset.py
       - name: Check session log rotation and file locks
         run: python -B tests/check_crash_logs.py
       - name: Check campaign rescue and disconnection
@@ -83,9 +87,51 @@ jobs:
             $dest = if ($file.EndsWith('.dll')) { '../dist/client' } else { '../dist/symbols' }
             Copy-Item -LiteralPath $match[0].FullName -Destination $dest
           }
+      - name: Verify and package the 0.30.6 test client
+        if: github.ref == 'refs/heads/release/coop-relay-test-0.30.6'
+        shell: pwsh
+        run: |
+          $dll = 'dist/client/F4MPClient.dll'
+          $data = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $dll).Path)
+          $pe = [BitConverter]::ToInt32($data, 60)
+          if ([BitConverter]::ToUInt32($data, $pe) -ne 0x4550 -or
+              [BitConverter]::ToUInt16($data, $pe + 4) -ne 0x8664 -or
+              !([BitConverter]::ToUInt16($data, $pe + 22) -band 0x2000)) { throw 'Expected x64 DLL' }
+          $strings = [Text.Encoding]::ASCII.GetString($data)
+          foreach ($mark in 'F4SEPlugin_Load','F4SEPlugin_Version','Coop Relay 0.30.6 (modified, test)','blocked removal burst','local power armor activation') {
+            if (!$strings.Contains($mark)) { throw "Missing $mark" }
+          }
+          $hash = (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash.ToLowerInvariant()
+          $source = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/tree/$env:GITHUB_SHA"
+          $build = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          Copy-Item -LiteralPath 'LICENSE','NOTICE','LICENSES' -Destination 'dist/client' -Recurse
+          $credits = (Get-Content -Raw -LiteralPath NOTICE) -split "CREDITS\r?\n-+\r?\n", 2
+          if ($credits.Count -ne 2) { throw 'Missing credits' }
+          @"
+          Coop Relay 0.30.6 (modified, test) | Windows x64
+          Unofficial test client by banner90 for Update 30
+
+          请使用问题发生前的独立测试存档。旧档丢失的建筑和已删除的机架不会自动恢复。
+          退出游戏和启动器。备份原 DLL、.fos 及同名 .f4se，保留原有依赖和 INI。
+          所有测试玩家把 F4MPClient.dll 同时替换到启动器的 mod 目录和游戏的 Data\F4SE\Plugins 目录。
+          如配置了 PluginsDir，请以自定义目录为准。进入游戏按 F1 确认 0.30.6。
+          无需先装 0.30.5。独立服务器沿用 0.30.1。回退时恢复两份 DLL 和配对存档。
+
+          请对比两端工坊新建、单件拆除、接线和跨聚落返回。连续拆除超过 8 件可能被整批忽略。
+          队友可能显示普通衣着，不会再为远端穿脱生成可操作的机架。用真实机架测试本机穿脱。
+          读档后检查随从装备，保留两端 Coop Relay.log 和复现时间。
+
+          Source $source
+          Build $build
+          F4MPClient.dll SHA-256 $hash
+
+          FathersFallout - Copyright (C) 2026 FatherLamb
+          $($credits[1])
+          "@ | Set-Content -LiteralPath dist/client/README.txt -Encoding utf8BOM
+          "F4MPClient.dll SHA-256 $hash" >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
         with:
-          name: client
+          name: ${{ github.ref == 'refs/heads/release/coop-relay-test-0.30.6' && 'CoopRelay-0.30.6-test-client-win64' || 'client' }}
           path: dist/client
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
@@ -102,7 +148,8 @@ jobs:
       github.ref != 'refs/heads/release/coop-relay-0.30.2' &&
       github.ref != 'refs/heads/release/coop-relay-test-0.30.3' &&
       github.ref != 'refs/heads/release/coop-relay-test-0.30.4' &&
-      github.ref != 'refs/heads/release/coop-relay-test-0.30.5'
+      github.ref != 'refs/heads/release/coop-relay-test-0.30.5' &&
+      github.ref != 'refs/heads/release/coop-relay-test-0.30.6'
     runs-on: windows-2022
     timeout-minutes: 65
     steps:

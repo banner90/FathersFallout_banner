@@ -50,6 +50,7 @@ namespace F4MP::Workshop
             bool shared = false;
             RE::NiPoint3 pos, ang;
             bool fresh = false;   // loaded from the co-save: take its position before comparing
+            bool blocked = false; // keep unsafe legacy BLDS rows inert until the next load
         };
         std::unordered_map<uint32_t, Tracked> g_tracked;
         std::unordered_map<Key, uint32_t, KeyHash> g_byKey;
@@ -117,6 +118,58 @@ namespace F4MP::Workshop
         bool Gone(RE::TESObjectREFR* ref) { return !ref || ref->IsDeleted() || ref->IsDisabled(); }
         bool IsWire(RE::TESObjectREFR* r);   // a power wire (below)
 
+        // WorkshopItemKeyword also links settlers to their workbench. Of the actor bases,
+        // admit only turrets actually produced by a settlement recipe in the loaded plugins.
+        bool IsBuildBase(RE::TESForm* base)
+        {
+            using Type = RE::ENUM_FORM_ID;
+            if (!base || !base->GetFormID() || base->GetFormID() >= kDynamicFormIdStart) return false;
+            const auto type = base->GetFormType();
+            if (type == Type::kLVLN || type == Type::kACHR || type == Type::kBNDS) return false;
+            if (type != Type::kNPC_) return base->As<RE::TESBoundObject>() != nullptr;
+
+            constexpr uint32_t kActorTypeTurret = 0x000B2BF3;
+            constexpr uint32_t kWorkshopExterior = 0x0005A0C8;
+            auto* npc = base->As<RE::TESNPC>();
+            if (!npc) return false;
+            auto* race = npc->GetFormRace();
+            if (!npc->HasKeywordID(kActorTypeTurret) && !(race && race->HasKeywordID(kActorTypeTurret))) return false;
+            auto* data = RE::TESDataHandler::GetSingleton();
+            if (!data) return false;
+            static std::unordered_set<uint32_t> turrets;
+            static bool ready = false;
+            if (!ready) {
+                const auto& recipes = data->GetFormArray<RE::BGSConstructibleObject>();
+                if (recipes.empty()) return false;
+                for (auto* recipe : recipes) {
+                    if (!recipe || !recipe->benchKeyword || recipe->benchKeyword->GetFormID() != kWorkshopExterior) continue;
+                    auto* item = recipe->GetCreatedItem();
+                    if (item && item->GetFormType() == Type::kNPC_) turrets.insert(item->GetFormID());
+                }
+                ready = true;
+            }
+            return turrets.contains(base->GetFormID());
+        }
+
+        bool IsBuildReference(RE::TESObjectREFR* ref)
+        {
+            if (!ref || ref->GetFormID() < kDynamicFormIdStart) return false;
+            auto* base = ref->GetObjectReference();
+            return IsBuildBase(base) && (bool(ref->As<RE::Actor>()) == (base->GetFormType() == RE::ENUM_FORM_ID::kNPC_));
+        }
+
+        // BLDS v1 has no type information. Validate on use, after the cell has loaded.
+        // Missing forms are inconclusive. Never send a scrap or lose an old link on that basis.
+        bool IsUsableBuild(Tracked& t, RE::TESObjectREFR* ref)
+        {
+            if (t.blocked || !ref || !ref->GetObjectReference()) return false;
+            if (IsBuildReference(ref)) return true;
+            t.blocked = true;
+            REX::INFO("[Workshop] isolated build link local={:08X} base={:08X} source={:08X} (retained in BLDS)",
+                ref->GetFormID(), ref->GetObjectReference()->GetFormID(), t.key.ref);
+            return false;
+        }
+
         bool Moved(const Tracked& t, const RE::TESObjectREFR* ref)
         {
             const auto p = ref->data.location, a = ref->data.angle;
@@ -152,8 +205,10 @@ namespace F4MP::Workshop
             auto* kw = ItemKeyword();
             if (!tes || !pl || !kw) return;
             tes->ForEachReferenceInRange(pl->GetPosition(), kScanRadius, [&](RE::TESObjectREFR* ref) {
-                if (ref && ref->GetFormID() >= kDynamicFormIdStart && !Gone(ref) && !IsWire(ref) && ref->GetLinkedRef(kw))
-                    fn(ref);
+                if (ref && ref->GetFormID() >= kDynamicFormIdStart && !Gone(ref) && !IsWire(ref) && ref->GetLinkedRef(kw)) {
+                    auto it = g_tracked.find(ref->GetFormID());
+                    if (it == g_tracked.end() ? IsBuildReference(ref) : IsUsableBuild(it->second, ref)) fn(ref);
+                }
                 return RE::BSContainer::ForEachResult::kContinue;
             });
         }
@@ -261,8 +316,10 @@ namespace F4MP::Workshop
             });
             // Shared objects that were scrapped or stored.
             std::vector<uint32_t> gone;
-            for (auto& [fid, t] : g_tracked)
-                if (Gone(Lookup<RE::TESObjectREFR>(fid))) gone.push_back(fid);
+            for (auto& [fid, t] : g_tracked) {
+                auto* ref = Lookup<RE::TESObjectREFR>(fid);
+                if (IsUsableBuild(t, ref) && Gone(ref)) gone.push_back(fid);
+            }
             for (uint32_t fid : gone) {
                 const Tracked t = g_tracked[fid];
                 g_tracked.erase(fid);
@@ -285,7 +342,7 @@ namespace F4MP::Workshop
             tes->ForEachReferenceInRange(where->GetPosition(), 1000.0f, [&](RE::TESObjectREFR* ref) {
                 auto* b = ref ? ref->GetObjectReference() : nullptr;
                 if (b && b->GetFormID() == base && ref->GetFormID() >= kDynamicFormIdStart && !g_tracked.count(ref->GetFormID()) &&
-                    !Gone(ref) && (!found || ref->GetFormID() > found->GetFormID()))
+                    !Gone(ref) && IsBuildReference(ref) && (!found || ref->GetFormID() > found->GetFormID()))
                     found = ref;
                 return RE::BSContainer::ForEachResult::kContinue;
             });
@@ -372,8 +429,10 @@ namespace F4MP::Workshop
         // removes it for good; a guest only hides it while connected (its own save keeps it).
         bool ApplyRemoteScrap(uint32_t fid)
         {
+            if (fid >= kDynamicFormIdStart) return true; // ignore: not a plugin scrap, no retry
             auto* ref = Lookup<RE::TESObjectREFR>(fid);
             if (!ref) return false;
+            if (ref->As<RE::Actor>()) return true;
             g_remoteScrapped.insert(fid);
             g_pluginPresent.erase(fid);
             if (F4MP::IsHost()) {
@@ -395,10 +454,15 @@ namespace F4MP::Workshop
 
         uint32_t LocalFor(uint32_t owner, uint32_t ref)
         {
-            if (owner == 0) return ref;                     // plugin reference
-            if (owner == MyKey()) return g_tracked.count(ref) ? ref : 0;
-            auto it = g_byKey.find({ owner, ref });
-            return it != g_byKey.end() ? it->second : 0;
+            if (!owner) return ref < kDynamicFormIdStart ? ref : 0; // plugin reference
+            const Key key{ owner, ref };
+            auto it = g_byKey.find(key);
+            if (it == g_byKey.end() || !it->second) return 0;
+            const auto fid = it->second;
+            auto row = g_tracked.find(fid);
+            if (row == g_tracked.end() || !row->second.shared || row->second.key != key) return 0;
+            auto* live = Lookup<RE::TESObjectREFR>(fid);
+            return IsUsableBuild(row->second, live) && !Gone(live) ? fid : 0;
         }
     }
 
@@ -610,7 +674,7 @@ namespace F4MP::Workshop
     static void RemoveWire(uint32_t fid)
     {
         auto* w = Lookup<RE::TESObjectREFR>(fid);
-        if (!w || Gone(w)) return;
+        if (!w || Gone(w) || !IsWire(w)) return;
         RE::SplineUtils::DisconnectSpline(*w);
         w->Disable();
         w->SetDelete(true);
@@ -829,7 +893,12 @@ namespace F4MP::Workshop
         auto* bench = Lookup<RE::TESObjectREFR>(m.workshopFormId);
         auto* base = RE::TESForm::GetFormByID(m.baseFormId);
         auto* kw = ItemKeyword();
-        if (!bench || !bench->Get3D() || !base || !kw) {
+        if (!key.owner || key.ref < kDynamicFormIdStart || m.workshopFormId >= kDynamicFormIdStart ||
+            !IsBuildBase(base) || (bench && bench->As<RE::Actor>())) {
+            REX::INFO("[Workshop] rejected build source={:08X} base={:08X}", key.ref, m.baseFormId);
+            return;
+        }
+        if (!bench || !bench->Get3D() || !kw) {
             REX::INFO("[Workshop] player {} built {:08X} at workbench {:#x}: not loaded here, skipped", m.senderId, m.baseFormId, m.workshopFormId);
             return;
         }
@@ -842,6 +911,7 @@ namespace F4MP::Workshop
 
     void OnMoved(const CoopBuildMovedMsg& m)
     {
+        if (!m.ownerId) return;
         const uint32_t fid = LocalFor(m.ownerId, m.ownerRefFormId);
         auto it = g_tracked.find(fid);
         if (!fid || it == g_tracked.end()) return;
@@ -854,6 +924,7 @@ namespace F4MP::Workshop
 
     void OnRemoved(const CoopBuildRemovedMsg& m)
     {
+        if (!m.ownerId) return;
         const uint32_t fid = LocalFor(m.ownerId, m.ownerRefFormId);
         auto it = g_tracked.find(fid);
         if (!fid || it == g_tracked.end()) return;
@@ -934,7 +1005,7 @@ namespace F4MP::Workshop
         if (!base) return;
         const auto type = base->GetFormType();
         CoopRefActivatedMsg msg{};
-        if (auto it = g_tracked.find(target->GetFormID()); it != g_tracked.end() && it->second.shared) {
+        if (auto it = g_tracked.find(target->GetFormID()); it != g_tracked.end() && it->second.shared && IsUsableBuild(it->second, target)) {
             // Built objects: doors, lights, switches. Not furniture/containers/workbenches (those
             // would sit the other player's body down or open menus).
             if (type != RE::ENUM_FORM_ID::kDOOR && type != RE::ENUM_FORM_ID::kACTI && type != RE::ENUM_FORM_ID::kLIGH) return;
@@ -997,7 +1068,7 @@ namespace F4MP::Workshop
     bool BuildKey(RE::TESObjectREFR* ref, uint32_t& owner, uint32_t& key)
     {
         auto it = ref ? g_tracked.find(ref->GetFormID()) : g_tracked.end();
-        if (it == g_tracked.end() || !it->second.shared) return false;
+        if (it == g_tracked.end() || !it->second.shared || !IsUsableBuild(it->second, ref) || Gone(ref)) return false;
         owner = it->second.key.owner;
         key = it->second.key.ref;
         return true;
@@ -1130,8 +1201,11 @@ namespace F4MP::Workshop
             const uint32_t fid = ref->GetFormID();
             auto& t = g_tracked[fid];
             if (t.shared && t.key.owner != MyKey()) return;   // a copy of someone else's: they have it
-            if (!t.shared) {                                   // an old build of ours: shared from now on
+            if (!t.shared || t.fresh) {
                 Remember(t, ref);
+                t.fresh = false;
+            }
+            if (!t.shared) {                                   // an old build of ours: shared from now on
                 t.key = { MyKey(), fid };
                 t.shared = true;
                 g_byKey[t.key] = fid;
@@ -1147,7 +1221,7 @@ namespace F4MP::Workshop
         });
         std::vector<uint32_t> scrapped;
         tes->ForEachReferenceInRange(at, radius, [&](RE::TESObjectREFR* ref) {
-            if (ref && ref->GetFormID() < kDynamicFormIdStart && ref->IsDeleted()) scrapped.push_back(ref->GetFormID());
+            if (ref && ref->GetFormID() < kDynamicFormIdStart && !ref->As<RE::Actor>() && ref->IsDeleted()) scrapped.push_back(ref->GetFormID());
             return RE::BSContainer::ForEachResult::kContinue;
         });
 
@@ -1202,7 +1276,7 @@ namespace F4MP::Workshop
         if (m.targetId != NetworkClient::GetInstance().GetPlayerId() || F4MP::IsHost()) return;
         size_t n = 0;
         for (uint32_t i = 0; i < (std::min)(m.count, static_cast<uint32_t>(kMaxRefsPerMsg)); ++i)
-            if (auto* ref = Lookup<RE::TESObjectREFR>(m.refs[i]); ref && !ref->IsDisabled()) { Hide(ref); ++n; }
+            if (auto* ref = Lookup<RE::TESObjectREFR>(m.refs[i]); WatchedPluginRef(ref)) { Hide(ref); ++n; }
         if (n) REX::INFO("[World] hid {} object(s) the host scrapped", n);
     }
 
@@ -1210,7 +1284,8 @@ namespace F4MP::Workshop
 
     void OnGameLoaded()
     {
-        UnhideAll("game loaded");   // a save made while connected: show our own world again
+        UnhideAll("game loaded");
+        for (auto& [fid, t] : g_tracked) IsUsableBuild(t, Lookup<RE::TESObjectREFR>(fid));   // a save made while connected: show our own world again
     }
 
     // Record 'BLDS' v1: count, then (our ref, owner key, owner's ref) per shared build. Kept in the

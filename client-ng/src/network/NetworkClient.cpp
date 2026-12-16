@@ -139,12 +139,12 @@ bool NetworkClient::Connect(const std::string& address, uint16_t port) {
 
 void NetworkClient::Disconnect() {
     std::lock_guard<std::mutex> lock(m_mutex);
+    m_activeSession = 0;
     if (m_connection != k_HSteamNetConnection_Invalid) {
         if (m_steam) SteamLink::Close(m_connection);
         else m_sockets->CloseConnection(m_connection, 0, "Disconnecting", false);
         m_connection = k_HSteamNetConnection_Invalid;
     }
-    m_connected = false;
     m_playerId = 0;
     {
         std::lock_guard<std::mutex> rlock(m_remoteMutex);
@@ -199,37 +199,44 @@ void NetworkClient::OnConnStatusChanged(SteamNetConnectionStatusChangedCallback_
         return;
     }
     switch (info->m_info.m_eState) {
-        case k_ESteamNetworkingConnectionState_Connected:
+        case k_ESteamNetworkingConnectionState_Connected: {
+            std::lock_guard lock(m_mutex);
+            if (info->m_hConn != m_connection || info->m_hConn == k_HSteamNetConnection_Invalid) break;
             REX::INFO("[Network] transport connected, sending handshake...");
             SendConnectionRequest();
             break;
+        }
 
         case k_ESteamNetworkingConnectionState_ClosedByPeer:
-        case k_ESteamNetworkingConnectionState_ProblemDetectedLocally:
-            REX::WARN("[Network] connection closed: {}", info->m_info.m_szEndDebug);
+        case k_ESteamNetworkingConnectionState_ProblemDetectedLocally: {
+            std::lock_guard lock(m_mutex);
+            if (info->m_hConn != m_connection || info->m_hConn == k_HSteamNetConnection_Invalid) break;
+            m_lastCloseWasAttempt = m_activeSession.exchange(0) == 0;
+            REX::WARN("[Network] connection closed: {} (state={} reason={} player={})",
+                info->m_info.m_szEndDebug, static_cast<int>(info->m_info.m_eState),
+                info->m_info.m_eEndReason, GetPlayerId());
             {
                 std::lock_guard<std::mutex> l(m_statusMutex);
                 m_lastError = info->m_info.m_szEndDebug[0] ? info->m_info.m_szEndDebug : "connection closed";
             }
-            m_lastCloseWasAttempt = !m_connected;
             if (m_connection != k_HSteamNetConnection_Invalid) {
                 if (m_steam) SteamLink::Close(m_connection);
                 else m_sockets->CloseConnection(m_connection, 0, nullptr, false);
                 m_connection = k_HSteamNetConnection_Invalid;
             }
-            m_connected = false;
             m_playerId = 0;
             {
                 std::lock_guard<std::mutex> rlock(m_remoteMutex);
                 m_remotePlayers.clear();   // forget remote players when the connection closes
                 m_remoteLastSeen.clear();
                 m_remoteAppearance.clear();
-        m_remoteNpcs.clear();
-        m_npcLastSeen.clear();
-        m_remoteStamp.clear();
-        m_npcStamp.clear();
+                m_remoteNpcs.clear();
+                m_npcLastSeen.clear();
+                m_remoteStamp.clear();
+                m_npcStamp.clear();
             }
             break;
+        }
 
         default:
             break;
@@ -247,12 +254,18 @@ void NetworkClient::PumpMessages() {
     if (m_steam) {
         SteamLink::RunCallbacks();
         std::string why;
-        const int st = SteamLink::State(m_connection, why);
+        const auto polled = m_connection.load();
+        if (!m_steam || polled == k_HSteamNetConnection_Invalid) return;
+        const int st = SteamLink::State(polled, why);
         if (st != m_steamState) {
-            const int before = m_steamState;
-            m_steamState = st;
+            int before;
+            {
+                std::lock_guard lock(m_mutex);
+                if (!m_steam || polled != m_connection) return;
+                before = m_steamState.exchange(st);
+            }
             SteamNetConnectionStatusChangedCallback_t fake{};
-            fake.m_hConn = m_connection;
+            fake.m_hConn = polled;
             fake.m_info.m_eState = static_cast<ESteamNetworkingConnectionState>(st);
             fake.m_eOldState = static_cast<ESteamNetworkingConnectionState>(before);
             strncpy_s(fake.m_info.m_szEndDebug, why.empty() ? "Steam connection lost" : why.c_str(), _TRUNCATE);
@@ -281,13 +294,19 @@ void NetworkClient::PumpMessages() {
                 const size_t acceptSize = (size_t)msg->m_cbSize - sizeof(MessageHeader);
                 if ((size_t)msg->m_cbSize < sizeof(MessageHeader) + kConnectionAcceptedV1Size) { msg->Release(); continue; }
                 const auto* accept = reinterpret_cast<const ConnectionAcceptedMsg*>(payload);
-                m_acceptFlags = acceptSize >= sizeof(ConnectionAcceptedMsg) ? accept->flags : 0u;   // before m_connected
+                // A queued acceptance cannot revive a cancelled or replaced connection.
+                std::lock_guard lock(m_mutex);
+                if (msg->m_conn != m_connection || msg->m_conn == k_HSteamNetConnection_Invalid || IsConnected()) {
+                    msg->Release();
+                    continue;
+                }
+                m_acceptFlags = acceptSize >= sizeof(ConnectionAcceptedMsg) ? accept->flags : 0u;
                 if (m_acceptFlags.load() & kAcceptDedicated)
                     REX::INFO("[Network] dedicated server: {}", (m_acceptFlags.load() & kAcceptYouHost) ? "we host the shared world" : "someone else hosts (or nobody yet)");
                 m_playerId = accept->playerId;
-                m_connected = true;
+                m_activeSession = ++m_sessionSerial;
                 REX::INFO("[Network] connected! ID {}, players {}/{}",
-                    m_playerId, accept->currentPlayers, accept->maxPlayers);
+                    accept->playerId, accept->currentPlayers, accept->maxPlayers);
             } else if (header->type == MessageType::ConnectionRejected) {
                 REX::ERROR("[Network] connection rejected by the server");
                 std::lock_guard<std::mutex> l(m_statusMutex);

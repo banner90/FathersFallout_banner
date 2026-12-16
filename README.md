@@ -1,11 +1,13 @@
-# Coop Relay 0.30.6 test branch
+# Coop Relay 0.30.7 test branch
 
 Unofficial modified Windows x64 client by banner90. For the published 0.30.3 Alpha, see the [release guide](RELEASE.md).
 
-Use this test client on every participating PC with the [0.30.1 dedicated server](https://github.com/banner90/FathersFallout_banner/releases/tag/v0.30.1-alpha). The protocol and 36-byte NPC state packet are unchanged. Back up the save and its matching .f4se file. Keep the DLL in the launcher’s mod folder and in Data/F4SE/Plugins identical. Check F1 for **Coop Relay 0.30.6 (modified, test)**.
+Use this test client on every participating PC with the [0.30.1 dedicated server](https://github.com/banner90/FathersFallout_banner/releases/tag/v0.30.1-alpha). The protocol and 36-byte NPC state packet are unchanged. Back up the save and its matching .f4se file. Keep the DLL in the launcher’s mod folder and in Data/F4SE/Plugins identical. Check F1 for **Coop Relay 0.30.7 (modified, test)**.
 
 Use a separate test save from before the problem. The client cannot restore lost buildings or repair an existing save that points to a deleted power armor frame.
 
+- Travel to the host and change interiors. After a load or a long client stall, wait for the scene to settle. Check both players' health and compare the [Explosions] records in Coop Relay.log. New events should replay at the verified position. The client skips events older than 750 ms, events in the first three seconds after a transition, unverified placements, and events beyond the 6,000-unit scan radius. Some distant or delayed effects may therefore be absent. Local damage still applies.
+- Rejoin after a disconnect and check the F1 connection state. A cancelled trip should never finish in a new session or announce arrival while offline. A slow load with a live connection to the same host should still complete. Check [Network] and [Travel] in both clients' logs.
 - Open a different workshop, travel back and compare the original structures and wires. The client only sends a removal after seeing the same live reference in the current workshop and then seeing it marked deleted. Storage and temporary disabling can leave copies on other PCs. Recipients wait for a 500 ms gap, check the sender’s position and ignore batches of more than eight removals per sender. Rapid legitimate edits may need manual reconciliation. Check [Workshop] on both PCs.
 - Enter and exit a real power armor frame locally. Teammates may appear in ordinary clothing. Their mirrored bodies no longer create usable frames or leave parked replicas behind.
 - Load another save and reconnect. Check that pending workshop edits and NPC equipment from the previous save are gone.

@@ -5,6 +5,7 @@
 #ifndef F4MPCLIENT_NETWORKCLIENT_H
 #define F4MPCLIENT_NETWORKCLIENT_H
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <string>
@@ -724,9 +725,11 @@ public:
     bool Connect(const std::string& address, uint16_t port = DEFAULT_SERVER_PORT);
     void Disconnect();
 
-    bool IsConnected() const { return m_connected; }
+    // A player ID or endpoint can be reused even when the old trip belongs to another game.
+    uint64_t ActiveSession() const { return m_activeSession.load(); }
+    bool IsConnected() const { return ActiveSession() != 0; }
     // Transport opened but not accepted yet (no answer from the server so far).
-    bool IsConnecting() const { return m_connection != k_HSteamNetConnection_Invalid && !m_connected; }
+    bool IsConnecting() const { return m_connection != k_HSteamNetConnection_Invalid && !IsConnected(); }
     // Why the last attempt/connection ended ("" if none), and "ip:port" of the last Connect.
     std::string GetLastError() { std::lock_guard<std::mutex> l(m_statusMutex); return m_lastError; }
     std::string GetTarget() { std::lock_guard<std::mutex> l(m_statusMutex); return m_target; }
@@ -774,20 +777,21 @@ private:
     ISteamNetworkingSockets* m_sockets = nullptr;
     ISteamNetworkingUtils* m_utils = nullptr;
 
-    HSteamNetConnection m_connection = k_HSteamNetConnection_Invalid;
-    bool m_steam = false;     // m_connection is a Steam peer-to-peer connection (SteamLink)
-    int m_steamState = 0;     // its last polled state
+    std::atomic<HSteamNetConnection> m_connection{ k_HSteamNetConnection_Invalid };
+    std::atomic<bool> m_steam{ false };     // m_connection is a Steam peer-to-peer connection (SteamLink)
+    std::atomic<int> m_steamState{ 0 };     // its last polled state
     bool m_ownSteamEvent = false;
 
-    bool m_connected = false;
+    uint64_t m_sessionSerial = 0;  // advanced only under m_mutex on acceptance
+    std::atomic<uint64_t> m_activeSession{ 0 };
     std::atomic<uint32_t> m_acceptFlags{ 0 };
     std::mutex m_statusMutex;
     std::string m_lastError;
     std::string m_target;
     std::string m_sessionTarget;
-    bool m_lastCloseWasAttempt = false;
+    std::atomic<bool> m_lastCloseWasAttempt{ false };
     bool m_initialized = false;
-    uint32_t m_playerId = 0;
+    std::atomic<uint32_t> m_playerId{ 0 };
     std::string m_playerName = "Wastelander";
     std::string m_password;
 

@@ -155,7 +155,8 @@ namespace F4MP
     }
 
     static void BodiesSync();       // defined further down
-    static void MaybeTravelOnJoin();
+    static void TickHostTravel(uint64_t session, const std::unordered_map<uint32_t, Network::PlayerPositionMsg>& remotes);
+    static void ResetHostTravel();
     static void BroadcastNpcs();    // host: difundir NPCs cercanos
     static void NpcsSync();         // guest: drive local NPCs by FormID
     static void ReleaseAllDriven();
@@ -533,6 +534,9 @@ namespace F4MP
     static std::unordered_set<uint32_t> g_markersKnown;          // ours, and markers that were there before a request
     static std::chrono::steady_clock::time_point g_markerAskedAt{};
 
+    // Allocate through one pool so a replay never borrows the body or an NPC path target.
+    static constexpr uint32_t kReplayMarkerKey = 0xFFFFFFFFu;
+
     static RE::TESObjectREFR* MarkerFor(uint32_t a_npc)
     {
         auto lookup = [](uint32_t id) { auto* f = id ? RE::TESForm::GetFormByID(id) : nullptr; return f ? f->As<RE::TESObjectREFR>() : nullptr; };
@@ -547,7 +551,7 @@ namespace F4MP
         }
         auto* pl = RE::PlayerCharacter::GetSingleton();
         auto* tes = RE::TES::GetSingleton();
-        if (!pl || !tes || g_npcMarker.size() >= (a_npc ? 48u : 49u)) return nullptr;
+        if (!pl || !tes || g_npcMarker.size() >= (a_npc ? 48u : 49u) + g_npcMarker.count(kReplayMarkerKey)) return nullptr;
         const auto now = std::chrono::steady_clock::now();
         auto scan = [&](bool a_take) {
             RE::TESObjectREFR* found = nullptr;
@@ -570,13 +574,18 @@ namespace F4MP
             }
             return nullptr;   // still on its way
         }
-        scan(false);   // whatever markers are around now (the explosions' one) are not ours
+        scan(false);   // existing markers do not belong to this new request
         // Forced persistent (ObjectReference.PlaceAtMe): a console placeatme marker is a temporary reference, and
         // handing one to a script function crashed the game.
         auto* xmarker = RE::TESForm::GetFormByID(0x3B);
         if (!xmarker || !PapyrusOnRef(pl, "PlaceAtMe", xmarker, 1, true, false, false)) return nullptr;
         g_markerAskedAt = now;
         return nullptr;
+    }
+
+    RE::TESObjectREFR* Explosions::ReplayMarker()
+    {
+        return MarkerFor(kReplayMarkerKey);
     }
 
     static void FreeMarker(uint32_t a_npc)
@@ -607,6 +616,8 @@ namespace F4MP
             if (end > start) lines.emplace_back(text.substr(start, end - start));
             start = end + 1;
         }
+        // Publish through the same guarded request as F1 before the bridge task can outlive a session.
+        if (std::erase(lines, "f4mp:gotohost")) GoToHost(false);
         if (lines.empty()) return;
         F4SE::GetTaskInterface()->AddTask([lines]() {
             for (auto& cmd : lines) {
@@ -1106,11 +1117,6 @@ namespace F4MP
                                 r->GetPosition().x, r->GetPosition().y, r->GetPosition().z);
                     continue;
                 }
-                // Test helper: "f4mp:gotohost" = the menu's "Go to host".
-                if (cmd == "f4mp:gotohost") {
-                    GoToHost(false);
-                    continue;
-                }
                 // Test helper: "f4mp:dump3d <refhex> [filter]" logs a reference's 3D tree (name, culled).
                 if (cmd.rfind("f4mp:dump3d ", 0) == 0) {
                     char filter[64]{};
@@ -1276,7 +1282,6 @@ namespace F4MP
             auto& net = Network::NetworkClient::GetInstance();
             net.PumpMessages();
             WatchConnection();
-            MaybeTravelOnJoin();
             if (const uint64_t host = Network::SteamLink::TakeJoinRequest())
                 F4SE::GetTaskInterface()->AddTask([host]() { StartSteamJoin(host); });
 
@@ -2114,6 +2119,7 @@ namespace F4MP
 
         auto& net = Network::NetworkClient::GetInstance();
         if (!net.IsConnected()) {
+            ResetHostTravel();
             // Disconnected: remove any body left over.
             if (g_spawnPending) EndBodySpawn();  // let the orphan sweep run even if we never rejoin
             for (auto& [pid, fid] : g_bodies) {
@@ -2128,7 +2134,9 @@ namespace F4MP
             BodyLights::Clear();
             return;
         }
+        const auto travelSession = net.ActiveSession();
         auto remotes = net.GetRemotePlayers();
+        TickHostTravel(travelSession, remotes);
 
         auto clockNow = std::chrono::steady_clock::now();  // for the log throttle
 
@@ -3581,45 +3589,91 @@ namespace F4MP
     }
 
     // ---- "Go to host": each player plays their own save, so joiners start wherever their save is.
-    // Travel uses the game's own commands: coc <cell> (interior) / cow <worldspace> x y (exterior),
-    // then setpos. The setpos task is queued through F4SE, which holds tasks until the new area has
-    // finished loading.
-    static bool g_travelOnJoin = true;          // FathersFallout.ini [Connect] TravelOnJoin
-    static std::atomic<bool> g_travelDone{ false };
+    // Only the main-thread body tick may touch game objects or run a travel command.
+    // F1 and respawn publish a request, never a delayed command with stale coordinates.
+    using TravelClock = std::chrono::steady_clock;
+    struct HostTravel {
+        uint64_t session = 0;
+        uint32_t host = 0, space = 0;
+        uint64_t serial = 0;
+        TravelClock::time_point since{};
+        bool quiet = false, started = false;
+    };
+    static std::atomic<bool> g_travelOnJoin{ true };
+    static std::atomic<uint64_t> g_autoTravelSession{ 0 };
     static std::mutex g_travelLock;
-    static bool g_travelPending = false;
-    static Network::PlayerPositionMsg g_travelTarget{};
-    static std::chrono::steady_clock::time_point g_travelStarted{};
+    static HostTravel g_offeredTrip, g_requestedTrip;
+    static uint64_t g_travelSerial = 0;
 
-    // The host's-world changes (pulling/hiding NPCs) wait until a guest has arrived and the area has
-    // settled: moving NPCs out of unloaded cells while a trip's load starts hung a guest's game.
+    static void ResetHostTravel()
+    {
+        HostTravel trip;
+        {
+            std::lock_guard l(g_travelLock);
+            trip = g_requestedTrip;
+            g_offeredTrip = g_requestedTrip = {};
+        }
+        if (trip.session) REX::INFO("[Travel] cancelled trip to host {} at session or world reset", trip.host);
+    }
+
     static bool TravelBusy()
     {
         if (IsHost()) return false;
         {
             std::lock_guard l(g_travelLock);
-            if (g_travelPending) return true;
+            if (g_requestedTrip.session) return true;
         }
-        if (g_travelOnJoin && !g_travelDone) return true;
+        if (g_travelOnJoin && g_autoTravelSession != Network::NetworkClient::GetInstance().ActiveSession()) return true;
         return !SettledFor(5);
     }
 
     static bool GoToHost(bool a_quiet = false)
     {
-        // Campaign co-op only: Wasteland Wars has no host to run to (random starts, sides fighting).
-        if (Wars::Mode()) {
-            if (!a_quiet) Notify("Coop Relay: Go to host is for campaign co-op only");
-            return false;
-        }
         auto& net = Network::NetworkClient::GetInstance();
-        const uint32_t hostId = Authority::HostId();
-        auto remotes = net.GetRemotePlayers();
-        auto it = remotes.find(hostId);
-        if (!net.IsConnected() || IsHost() || it == remotes.end()) {
-            if (!a_quiet) Notify("Coop Relay: the host's position isn't known yet");
-            return false;
+        const auto session = net.ActiveSession();
+        const auto players = net.GetRemotePlayers();
+        {
+            std::lock_guard l(g_travelLock);
+            auto remote = players.find(g_offeredTrip.host);
+            if (session && session == net.ActiveSession() && session == g_offeredTrip.session && g_offeredTrip.host
+                && g_offeredTrip.space && remote != players.end() && remote->second.cellId == g_offeredTrip.space) {
+                if (a_quiet && g_requestedTrip.session) return false;  // a manual request takes priority
+                g_requestedTrip = g_offeredTrip;
+                g_requestedTrip.serial = ++g_travelSerial;
+                g_requestedTrip.since = TravelClock::now();
+                g_requestedTrip.quiet = a_quiet;
+                return true;
+            }
         }
-        const auto target = it->second;
+        if (!a_quiet) Notify("Coop Relay: the host's position isn't known yet");
+        return false;
+    }
+
+    // Permit slow live loads, but expire a request that has not even started much sooner.
+    static bool TripExpired(const HostTravel& trip)
+    {
+        return TravelClock::now() - trip.since >= (trip.started ? std::chrono::minutes(6) : std::chrono::seconds(10));
+    }
+
+    static bool CurrentTrip(const HostTravel& trip)
+    {
+        auto& net = Network::NetworkClient::GetInstance();
+        if (!trip.session || net.ActiveSession() != trip.session || IsHost() || Authority::HostId() != trip.host) return false;
+        const auto players = net.GetRemotePlayers();
+        auto it = players.find(trip.host);
+        if (it == players.end() || it->second.cellId != trip.space) return false;
+        std::lock_guard l(g_travelLock);
+        return trip.serial == g_requestedTrip.serial && trip.session == net.ActiveSession() && !TripExpired(trip);
+    }
+
+    static void EndTrip(const HostTravel& trip)
+    {
+        std::lock_guard l(g_travelLock);
+        if (trip.serial == g_requestedTrip.serial) g_requestedTrip = {};
+    }
+
+    static bool StartHostTravel(const HostTravel& trip, const Network::PlayerPositionMsg& target)
+    {
         auto* space = RE::TESForm::GetFormByID(target.cellId);
         std::string travel;
         if (auto* cell = space ? space->As<RE::TESObjectCELL>() : nullptr) {
@@ -3633,20 +3687,14 @@ namespace F4MP
                 travel = std::string("cow ") + id + " " + std::to_string(cx) + " " + std::to_string(cy);
             }
         }
-        // Already in the host's space and close by: no loading screen needed.
-        // Same space and close by: just step over. Far away in the same worldspace: still use
-        // cow (a loading screen) - a setpos across the map hung a joiner's game.
         auto* player = RE::PlayerCharacter::GetSingleton();
-        const bool sameSpace = player && Authority::LocalSpace() == target.cellId;
-        float distance = 0.0f;
-        if (player) {
-            const auto me = player->GetPosition();
-            distance = std::sqrt((me.x - target.x) * (me.x - target.x) + (me.y - target.y) * (me.y - target.y));
-        }
+        if (!player) return false;
+        const bool sameSpace = Authority::LocalSpace() == target.cellId;
+        const auto me = player->GetPosition();
+        const float distance = std::sqrt((me.x - target.x) * (me.x - target.x) + (me.y - target.y) * (me.y - target.y));
         if (sameSpace && (distance < 8000.0f || travel.rfind("coc ", 0) == 0 || travel.empty())) travel.clear();
-        else if (sameSpace && a_quiet) {
-            // Joining in the same worldspace but far away: no automatic trip. The game's cow is a
-            // black screen that took 80-110 s in testing and over 5 minutes for a guest.
+        else if (sameSpace && trip.quiet) {
+            // Joining in the same worldspace but far away: avoid an automatic long loading screen.
             Notify(std::format("Coop Relay: the host is {:.0f} m away - walk over, or use Go to host in the menu",
                 distance * 0.0142875f));
             REX::INFO("[FathersFallout] joined {:.0f} units from the host in the same worldspace: no automatic trip", distance);
@@ -3656,82 +3704,93 @@ namespace F4MP
             REX::WARN("[FathersFallout] go to host: no editor id for space {:#x}", target.cellId);
             return false;
         }
-        REX::INFO("[FathersFallout] go to host {} at {:.0f} {:.0f} {:.0f} (space {:#x}): {}", hostId, target.x, target.y, target.z,
-            target.cellId, travel.empty() ? "same space" : travel);
-        Notify(travel.empty() ? "Coop Relay: travelling to the host..."
-                              : "Coop Relay: travelling to the host - the black screen can take a minute or two");
         {
             std::lock_guard l(g_travelLock);
-            g_travelTarget = target;
-            g_travelPending = true;
-            g_travelStarted = std::chrono::steady_clock::now();
+            if (g_requestedTrip.serial != trip.serial) return false;
+            g_requestedTrip.started = true;
+            g_requestedTrip.since = TravelClock::now();
         }
-        if (!travel.empty())
-            F4SE::GetTaskInterface()->AddTask([travel]() { RE::Console::ExecuteCommand(travel.c_str()); });
+        if (!CurrentTrip(trip)) return false;
+        REX::INFO("[FathersFallout] go to host {} at {:.0f} {:.0f} {:.0f} (space {:#x}): {}", trip.host, target.x, target.y, target.z,
+            target.cellId, travel.empty() ? "same space" : travel);
+        RE::SendHUDMessage::ShowHUDMessage(travel.empty() ? "Coop Relay: travelling to the host..."
+            : "Coop Relay: travelling to the host - the black screen can take a minute or two", nullptr, false, false);
+        if (!travel.empty()) {
+            if (!CurrentTrip(trip)) return false;
+            RE::Console::ExecuteCommand(travel.c_str());
+        }
         return true;
     }
 
-    // Second half of the trip: once we're in the host's space and nothing is loading, step next to
-    // the host (not inside them). Polled from the network thread.
-    static void FinishTravel()
+    static void TickHostTravel(uint64_t session, const std::unordered_map<uint32_t, Network::PlayerPositionMsg>& remotes)
     {
-        Network::PlayerPositionMsg target{};
+        auto& net = Network::NetworkClient::GetInstance();
+        if (!session || session != net.ActiveSession() || IsHost() || Wars::Mode() || g_inIntro) {
+            ResetHostTravel();
+            return;
+        }
+        const auto host = Authority::HostId();
+        const auto it = remotes.find(host);
+        const auto space = it == remotes.end() ? 0u : it->second.cellId;
+        HostTravel trip;
         {
             std::lock_guard l(g_travelLock);
-            if (!g_travelPending) return;
-            if (std::chrono::steady_clock::now() - g_travelStarted > std::chrono::seconds(90)) { g_travelPending = false; return; }
-            if (std::chrono::steady_clock::now() - g_travelStarted < std::chrono::milliseconds(1500)) return;
-            target = g_travelTarget;
+            g_offeredTrip = { session, host, space };
+            trip = g_requestedTrip;
         }
-        if (Authority::LocalSpaceAtomic() != target.cellId) return;
-        g_travelPending = false;
-        F4SE::GetTaskInterface()->AddTask([target]() {
-            auto* ui = RE::UI::GetSingleton();
-            if (ui && ui->GetMenuOpen("LoadingMenu")) {   // still loading: try again next poll
-                std::lock_guard l(g_travelLock);
-                g_travelPending = true;
-                return;
+        if (!trip.session) {
+            if (!g_travelOnJoin || g_autoTravelSession == session) return;
+            if (Downed::IsDown()) { g_autoTravelSession = session; return; }
+            if (!host || !space || !SettledFor(5) || !Authority::LocalSpace()) return;
+            g_autoTravelSession = session;
+            GoToHost(true);
+            return;
+        }
+        const auto elapsed = TravelClock::now() - trip.since;
+        const bool expired = TripExpired(trip);
+        if (trip.session != session || trip.host != host || trip.space != space || expired) {
+            REX::INFO("[Travel] cancelled trip to host {} (session changed {}, host/space changed {}, expired {})",
+                trip.host, trip.session != session, trip.host != host || trip.space != space, expired);
+            EndTrip(trip);
+            return;
+        }
+        g_autoTravelSession = session;
+        auto* ui = RE::UI::GetSingleton();
+        if (!ui || ui->GetMenuOpen("LoadingMenu")) return;
+        if (!CurrentTrip(trip)) { EndTrip(trip); return; }
+        const auto& target = it->second;
+        if (!trip.started) {
+            if (!StartHostTravel(trip, target)) EndTrip(trip);
+            return;
+        }
+        if (elapsed < std::chrono::milliseconds(1500) || Authority::LocalSpace() != space) return;
+        auto* pl = RE::PlayerCharacter::GetSingleton();
+        if (!pl) return;
+        const auto me = pl->GetPosition();
+        const float dx = me.x - target.x, dy = me.y - target.y;
+        // Never step across the map, even if the host moved during the load.
+        if (dx * dx + dy * dy > 12000.0f * 12000.0f) {
+            if (elapsed > std::chrono::seconds(5) && SettledFor(5)) {
+                REX::INFO("[Travel] cancelled long step to host {} after loading", host);
+                EndTrip(trip);
             }
-            // Only a short step: the space matched before a same-worldspace trip's load even began (a door
-            // taken while joining, testing), and a setpos across the map hangs the game on a black screen.
-            if (auto* pl = RE::PlayerCharacter::GetSingleton()) {
-                const auto me = pl->GetPosition();
-                const float dx = me.x - target.x, dy = me.y - target.y;
-                if (dx * dx + dy * dy > 12000.0f * 12000.0f) {
-                    std::lock_guard l(g_travelLock);
-                    g_travelPending = true;   // the trip's own load hasn't landed us yet (gives up after 90 s)
-                    return;
-                }
-            }
-            const float x = target.x + std::sin(target.angleZ + 1.57f) * 120.0f;
-            const float y = target.y + std::cos(target.angleZ + 1.57f) * 120.0f;
-            const std::string cmds[] = {
-                "player.setpos x " + std::to_string(x),
-                "player.setpos y " + std::to_string(y),
-                "player.setpos z " + std::to_string(target.z + 20.0f),
-            };
-            for (auto& c : cmds) RE::Console::ExecuteCommand(c.c_str());
-            REX::INFO("[FathersFallout] arrived next to the host ({:.0f} {:.0f} {:.0f})", x, y, target.z);
-            Notify("Coop Relay: you're next to the host");
-        });
-    }
-
-    // Joiners: travel once per connection, as soon as the host's position arrives.
-    static void MaybeTravelOnJoin()
-    {
-        FinishTravel();
-        auto& net = Network::NetworkClient::GetInstance();
-        if (!net.IsConnected()) { g_travelDone = false; return; }
-        if (IsHost() || !g_travelOnJoin || g_travelDone || g_inIntro || Wars::Mode()) return;
-        if (Downed::IsDown()) { g_travelDone = true; return; }  // rejoining to be revived here
-        auto remotes = net.GetRemotePlayers();
-        auto host = remotes.find(Authority::HostId());
-        if (host == remotes.end() || host->second.cellId == 0) return;   // where the host is isn't known yet
-        if (!SettledFor(5)) return;   // let the save finish loading before starting another load
-        // Mid-load (a door just taken) we're nowhere: a trip decided now picked the wrong kind.
-        if (Authority::LocalSpaceAtomic() == 0) return;
-        g_travelDone = true;
-        GoToHost(true);
+            return;
+        }
+        const float x = target.x + std::sin(target.angleZ + 1.57f) * 120.0f;
+        const float y = target.y + std::cos(target.angleZ + 1.57f) * 120.0f;
+        const std::string cmds[] = {
+            "player.setpos x " + std::to_string(x),
+            "player.setpos y " + std::to_string(y),
+            "player.setpos z " + std::to_string(target.z + 20.0f),
+        };
+        for (const auto& c : cmds) {
+            if (!CurrentTrip(trip)) return;
+            RE::Console::ExecuteCommand(c.c_str());
+        }
+        if (!CurrentTrip(trip)) return;
+        REX::INFO("[FathersFallout] arrived next to the host ({:.0f} {:.0f} {:.0f})", x, y, target.z);
+        RE::SendHUDMessage::ShowHUDMessage("Coop Relay: you're next to the host", nullptr, false, false);
+        EndTrip(trip);
     }
 
     // ---- Co-op characters: cached list + "create a new character" through the game's editor ----
@@ -3798,6 +3857,14 @@ namespace F4MP
                 return;
             }
         }
+    }
+
+    bool Explosions::Transitioning()
+    {
+        auto* ui = RE::UI::GetSingleton();
+        if (!ui || ui->GetMenuOpen("LoadingMenu") || !SettledFor(1)) return true;
+        std::lock_guard l(g_travelLock);
+        return g_requestedTrip.session != 0;
     }
 
     // ---- Menu page (drawn by the menu framework) ----
@@ -3881,8 +3948,11 @@ namespace F4MP
             }
             ImGuiMCP::InputTextWithHint("Password", "only if the host set one", g_password, sizeof(g_password), ImGuiMCP::ImGuiInputTextFlags_Password);
             ImGuiMCP::Checkbox("Join automatically next time a save loads", &s_auto);
-            if (ImGuiMCP::Checkbox("Travel to the host when I join", &g_travelOnJoin))
-                WritePrivateProfileStringA(Wars::ConnectSection(), "TravelOnJoin", g_travelOnJoin ? "1" : "0", IniPath().c_str());
+            bool travelOnJoin = g_travelOnJoin.load();
+            if (ImGuiMCP::Checkbox("Travel to the host when I join", &travelOnJoin)) {
+                g_travelOnJoin = travelOnJoin;
+                WritePrivateProfileStringA(Wars::ConnectSection(), "TravelOnJoin", travelOnJoin ? "1" : "0", IniPath().c_str());
+            }
             ImGuiMCP::BeginDisabled(g_serverAddr[0] == '\0');
             if (ImGuiMCP::Button("Join")) {
                 g_isHost = false;
@@ -3983,7 +4053,7 @@ namespace F4MP
     static void __stdcall RenderMenu()
     {
         auto& net = Network::NetworkClient::GetInstance();
-        ImGuiMCP::TextDisabled("Coop Relay 0.30.6 (modified, test)");
+        ImGuiMCP::TextDisabled("Coop Relay 0.30.7 (modified, test)");
         ImGuiMCP::TextDisabled("FathersFallout - Copyright (C) 2026 FatherLamb");
         ImGuiMCP::TextDisabled("F4MP - Copyright (C) 2020 Alin Octavian, Benjamin Kyd. Rework by Jous99.");
         Downed::RenderMenu();
@@ -4227,6 +4297,8 @@ namespace F4MP
         // would break it. New players join once they've left Vault 111 and saved.
         if (a_msg->type == F4SE::MessagingInterface::kPostLoadGame) {
             F4MP::CrashLog::Reassert();
+            ResetHostTravel();
+            g_npcMarker.erase(kReplayMarkerKey);
             F4MP::CrashLog::NoteGameLoaded();
             F4MP::Appearance::MarkLookDirty();   // another character may be loaded
             F4MP::Workshop::OnGameLoaded();
@@ -4292,7 +4364,7 @@ F4SE_PLUGIN_LOAD(const F4SE::LoadInterface* a_f4se)
 {
     const bool logReady = F4MP::CrashLog::KeepPreviousLog(a_f4se->GetSaveFolderName());
     F4SE::Init(a_f4se, { .log = logReady, .trampoline = true, .trampolineSize = 2048 });
-    REX::INFO("Coop Relay 0.30.6 (modified, test)");
+    REX::INFO("Coop Relay 0.30.7 (modified, test)");
     REX::INFO("FathersFallout - Copyright (C) 2026 FatherLamb");
     REX::INFO("F4MP - Copyright (C) 2020 Alin Octavian, Benjamin Kyd. Rework by Jous99. (GPL v3 + NOTICE)");
     REX::INFO("[FathersFallout] plugin loaded (CommonLibF4)");

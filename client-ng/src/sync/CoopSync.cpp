@@ -2383,6 +2383,12 @@ namespace F4MP::Coop
                 }
                 auto* target = targetPtr.get();
                 auto* cause = causePtr.get();
+                if (target && target == RE::PlayerCharacter::GetSingleton() && e.usesHitData &&
+                    e.hitData.flags.all(RE::HitData::Flag::kExplosion)) {
+                    const auto at = target->GetPosition();
+                    REX::INFO("[Explosions] local hit {:.1f} cause {:#x} at {:.0f} {:.0f} {:.0f}",
+                        e.hitData.healthDamage, cause ? cause->GetFormID() : 0u, at.x, at.y, at.z);
+                }
                 if (g_settings.hitTrace && (cause == RE::PlayerCharacter::GetSingleton() ||
                         (target && GetPlayerIdForBody(target->GetFormID())))) {
                     REX::INFO("[HitTrace] target {:#x} cause {:#x} usesHitData {} health {:.1f} flags {:#x}",
@@ -2850,7 +2856,7 @@ namespace F4MP::Coop
                 if (auto* m = As<CoopRefsHiddenMsg>(item); m && g_settings.building) Workshop::OnRefsHidden(*m);
                 break;
             case MessageType::CoopExplosion:
-                if (auto* m = As<CoopExplosionMsg>(item); m && g_settings.combat) Explosions::OnReceived(*m);
+                if (auto* m = As<CoopExplosionMsg>(item); m && g_settings.combat) Explosions::OnReceived(*m, item.receivedAt);
                 break;
             case MessageType::CoopNpcDamage:
                 if (auto* m = As<CoopNpcDamageMsg>(item); m && g_settings.combat) OnNpcDamage(*m);
@@ -3075,6 +3081,8 @@ namespace F4MP::Coop
         if (g_settings.combat) {
             WatchBodyDamage();
             Explosions::Tick();
+        } else {
+            Explosions::Reset();
         }
         { SlowWatch w("dynamic actors"); DynamicActors::ClientTick(); }
         { SlowWatch w("activity"); Activity::Tick(); }
@@ -3132,6 +3140,7 @@ namespace F4MP::Coop
     {
         ResetBodyEquipment();
         ResetReferenceCaches();
+        Explosions::Reset();
         Activity::OnGameLoaded();
         NpcLife::Clear(true);
         DynamicActors::OnGameLoaded();

@@ -36,6 +36,8 @@ namespace F4MP::DynamicActors
     bool IsOurCompanion(const RE::Actor* actor);
     void AnnounceCompanion(RE::Actor* actor);
     bool IsCompanionKey(uint32_t ownerId, uint32_t ownerFormId);
+    // The owner reported a companion in its NPC state. Only an exact mirror can be blocked.
+    void ConfirmCompanion(uint32_t ownerId, uint32_t ownerRefId, RE::Actor* copy);
 
     // Whether this local runtime actor is our copy of another player's (or one being spawned as one).
     bool IsMirrorCopy(uint32_t localFormId);

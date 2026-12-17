@@ -104,7 +104,9 @@ namespace F4MP::AimHook
         using UpdAnim_t = void (*)(RE::TESObjectREFR*, float);
         constexpr std::size_t kUpdateAnimationSlot = 0x9F;   // TESObjectREFR::UpdateAnimation
         UpdAnim_t g_origUpdAnim = nullptr;
-        std::atomic<int> g_spineMode{ 2 };          // 0 off, 1 column vectors (W = P*L), 2 row vectors
+        // The extra scene traversal after native animation appears in a crash stack.
+        // Keep the probe and native update active. Bone changes are debug-only.
+        std::atomic<int> g_spineMode{ 0 };          // 0 off, 1 column vectors (W = P*L), 2 row vectors
         std::atomic<float> g_spineScale{ 1.0f };
         std::atomic<int> g_spineLogged{ 0 };
 
@@ -215,6 +217,8 @@ namespace F4MP::AimHook
     void Install()
     {
         if (g_patched) return;
+        if (!g_spineMode.load(std::memory_order_relaxed))
+            REX::INFO("[AimHook] extra spine pose disabled, using native animation");
         PatchClass("MissileProjectile", RE::VTABLE::MissileProjectile[0]);
         PatchClass("BeamProjectile", RE::VTABLE::BeamProjectile[0]);
         PatchClass("ArrowProjectile", RE::VTABLE::ArrowProjectile[0]);
@@ -230,7 +234,7 @@ namespace F4MP::AimHook
         auto** vtbl = *reinterpret_cast<std::uintptr_t***>(a_anyBody);
         g_origUpdAnim = reinterpret_cast<UpdAnim_t>(vtbl[kUpdateAnimationSlot]);
         if (PatchSlot(reinterpret_cast<std::uintptr_t*>(&vtbl[kUpdateAnimationSlot]), reinterpret_cast<std::uintptr_t>(&UpdateAnimationHook)))
-            REX::INFO("[AimHook] body animation update hooked (vtable {:#x}): bodies bend with their player's look pitch",
+            REX::INFO("[AimHook] body animation probe installed (vtable {:#x})",
                 reinterpret_cast<std::uintptr_t>(vtbl));
     }
 
@@ -239,6 +243,9 @@ namespace F4MP::AimHook
 
     void SetSpine(int a_mode, float a_scale)
     {
+        if (a_mode != 1 && a_mode != 2) a_mode = 0;
+        if (a_mode)
+            REX::WARN("[AimHook] debug spine pose enabled (mode {}), extra scene traversal may crash the game", a_mode);
         g_spineMode.store(a_mode, std::memory_order_relaxed);
         g_spineScale.store(a_scale, std::memory_order_relaxed);
         g_spineLogged.store(0, std::memory_order_relaxed);

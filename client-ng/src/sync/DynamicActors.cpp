@@ -5,10 +5,12 @@
 #include "pch.h"
 #include "sync/DynamicActors.h"
 #include "sync/CoopSync.h"
+#include "sync/Explosions.h"
 #include "sync/Range.h"
 #include "sync/Authority.h"
 #include "network/NetworkClient.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <deque>
@@ -24,6 +26,8 @@ namespace F4MP::DynamicActors
 
         constexpr auto kAnnounceEvery = std::chrono::seconds(5);
         constexpr auto kForgetAfter = std::chrono::seconds(15);
+        // Distant NPCs are sent at 2 Hz. Allow a missed update, but not a pre-load pose.
+        constexpr auto kSpawnFreshness = std::chrono::milliseconds(1500);
 
         struct Announce
         {
@@ -32,25 +36,35 @@ namespace F4MP::DynamicActors
             float angleZ = 0.0f;
             Clock::time_point lastSeen;
             Clock::time_point retryAfter;
+            bool reportedDead = false;
         };
 
         // Key for another player's runtime actor: runtime IDs are only unique per game.
         uint64_t Key(uint32_t owner, uint32_t ref) { return (static_cast<uint64_t>(owner) << 32) | ref; }
 
         // owner side
-        std::unordered_map<uint32_t, Clock::time_point> g_lastAnnounced;
-        std::unordered_set<uint32_t> g_ourClaimed;   // announced once: stay ours while they exist
+        struct AnnouncedHere {
+            Clock::time_point at;
+            RE::ObjectRefHandle handle;
+            bool claimed;   // keep running our own runtime actors when area ownership changes
+        };
+        std::unordered_map<uint32_t, AnnouncedHere> g_lastAnnounced;
         // mirror side
         std::unordered_map<uint64_t, Announce> g_announced;       // (owner, ref) -> latest announce
         struct LocalCopy
         {
             uint32_t fid;
             RE::ObjectRefHandle handle;   // a recycled FormID must never give control of a local resident
+            bool companion = false;
+            bool blockQueued = false;
+            Clock::time_point retryBlockAfter{};
         };
         std::unordered_map<uint64_t, LocalCopy> g_map;
         std::unordered_map<uint32_t, uint64_t> g_mappedLocal;   // local FormID -> (owner, ref)
         std::unordered_map<uint32_t, RE::ObjectRefHandle> g_suppressed;
-        std::unordered_map<uint32_t, RE::ObjectRefHandle> g_retired;
+        // Remember origin separately from control. A copy can remain in the cell after
+        // its route expires, even after MarkAsDeleted or a transient form lookup failure.
+        std::unordered_map<uint32_t, RE::ObjectRefHandle> g_copyOrigins;
         std::unordered_set<uint64_t> g_companionKeys;   // (owner, owner's FormID) announced as a companion
         bool g_suppress = true;
 
@@ -87,10 +101,22 @@ namespace F4MP::DynamicActors
             return m != g_map.end() && m->second.fid == fid && CurrentActor(fid, m->second.handle) ? i->second : 0;
         }
 
-        bool Retired(uint32_t fid)
+        bool WasCopy(uint32_t fid, const RE::TESObjectREFR* actor = nullptr)
         {
-            auto it = g_retired.find(fid);
-            return it != g_retired.end() && CurrentActor(fid, it->second);
+            auto it = g_copyOrigins.find(fid);
+            if (it == g_copyOrigins.end()) return false;
+            auto ref = it->second.get();
+            if (!ref || ref->GetFormID() != fid) return false;
+            // This check only prevents retransmission. Never use it to modify an actor.
+            if (actor) return ref.get() == actor;
+            auto* current = Lookup<RE::Actor>(fid);
+            return !current || current == ref.get();
+        }
+
+        const AnnouncedHere* LastAnnouncement(RE::Actor* actor)
+        {
+            auto it = g_lastAnnounced.find(actor->GetFormID());
+            return it != g_lastAnnounced.end() && it->second.handle.get().get() == actor ? &it->second : nullptr;
         }
 
         void PruneCopies()
@@ -103,7 +129,7 @@ namespace F4MP::DynamicActors
                 return true;
             });
             auto gone = [](const auto& item) { return !CurrentActor(item.first, item.second); };
-            std::erase_if(g_retired, gone);
+            std::erase_if(g_copyOrigins, [](const auto& item) { return !item.second.get(); });
             std::erase_if(g_suppressed, gone);
         }
 
@@ -119,7 +145,7 @@ namespace F4MP::DynamicActors
         bool IsCoopActor(RE::TESObjectREFR* ref)
         {
             const uint32_t fid = ref->GetFormID();
-            if (GetPlayerIdForBody(fid) != 0 || MappedKey(fid) || Retired(fid)) return true;
+            if (GetPlayerIdForBody(fid) != 0 || WasCopy(fid, ref)) return true;
             auto* base = ref->GetObjectReference();
             const uint32_t b = base ? base->GetFormID() : 0;
             return b == 0x00000007 || b == 0x0003C62E || b == 0x0018E8F2 || b >= 0xFFF00000;
@@ -214,6 +240,35 @@ namespace F4MP::DynamicActors
             return source->Is(RE::ENUM_FORM_ID::kLVLN) && inList(inList, source, 0);
         }
 
+        bool ReadyToSpawn(uint64_t key, Announce& a, uint32_t space, Clock::time_point now)
+        {
+            // A placed companion already has a dedicated route. For an FF actor
+            // the announcement alone says nothing about whether it is alive.
+            if (static_cast<uint32_t>(key) < kRuntimeIdStart) return true;
+            Network::NpcStateMsg state{};
+            const auto since = std::max(a.lastSeen, now - kSpawnFreshness);
+            if (!Network::NetworkClient::GetInstance().TryGetRemoteNpc(key, space, since, state)) return false;
+            if (state.flags & Network::kNpcLifePending) return false;
+            if (state.isDead) {
+                if (!a.reportedDead) {
+                    a.reportedDead = true;
+                    static unsigned skipped = 0;
+                    if (++skipped <= 30 || skipped % 100 == 0)
+                        REX::INFO("[Dynamic] skipped dead spawn p{} {:#x} from {:#x}, hp {:.1f}",
+                            key >> 32, static_cast<uint32_t>(key), a.spawnFormId, state.health);
+                }
+                return false;
+            }
+            // A confirmed bleedout is recoverable. Older clients can report an
+            // ambiguous zero before their death flag changes, so wait for clarity.
+            const bool down = (state.flags & Network::kNpcLifeKnown) && (state.flags & Network::kNpcDown);
+            if (!down && !(state.health > 0.0f)) return false;
+            a.reportedDead = false;
+            a.pos = { state.x, state.y, state.z };
+            a.angleZ = state.angleZ;
+            return true;
+        }
+
         // A copy we just placed, in the half second before it's mapped: it looked like a spawn of our own,
         // was announced and its gear sent, and the other game made a copy of the copy.
         bool IsPendingCopy(uint32_t fid)
@@ -229,21 +284,21 @@ namespace F4MP::DynamicActors
 
         // A copy of someone's companion has their companion's dialogue: talking to it could start that
         // companion's scenes and quests in our game. ObjectReference.BlockActivation(true, true).
-        void BlockActivation(RE::TESObjectREFR* ref)
+        bool BlockActivation(RE::TESObjectREFR* ref)
         {
             auto* game = RE::GameVM::GetSingleton();
             auto vm = game ? game->GetVM() : nullptr;
-            if (!vm || !ref) return;
+            if (!vm || !ref) return false;
             const auto handle = vm->GetObjectHandlePolicy().GetHandleForObject(static_cast<std::uint32_t>(ref->GetFormType()), ref);
-            if (handle == vm->GetObjectHandlePolicy().EmptyHandle()) return;
-            vm->DispatchMethodCall(handle, "ObjectReference", "BlockActivation", nullptr, true, true);
+            if (handle == vm->GetObjectHandlePolicy().EmptyHandle()) return false;
+            return vm->DispatchMethodCall(handle, "ObjectReference", "BlockActivation", nullptr, true, true);
         }
 
         void RemoveLocal(const LocalCopy& copy)
         {
             if (auto* ref = CurrentActor(copy.fid, copy.handle)) {
-                // Keep ignoring this particular actor until the disable takes effect.
-                g_retired[copy.fid] = copy.handle;
+                if (copy.companion)
+                    REX::INFO("[Dynamic] retiring companion copy {:#x}, retaining its origin until the handle expires", copy.fid);
                 ref->Disable();
                 ref->SetWantsDelete(true);
                 ref->MarkAsDeleted();
@@ -253,7 +308,7 @@ namespace F4MP::DynamicActors
 
     void HostAnnounce(RE::Actor* actor)
     {
-        if (!actor) return;
+        if (!actor || actor->IsDeleted() || actor->IsDisabled()) return;
         const uint32_t hostId = actor->GetFormID();
         if (hostId < kRuntimeIdStart || IsCoopOwned(actor) || IsPendingCopy(hostId)) return;
         // Not before we know where the host is: right after joining every spot looked like ours, and the
@@ -263,14 +318,14 @@ namespace F4MP::DynamicActors
         // Only enemies used to stay ours: a settler or trader of ours stopped being announced whenever the
         // host came close, the host's copy was removed 15 s later and placed again when the area flipped
         // back.
-        if (!g_ourClaimed.contains(hostId) && !Authority::IOwnArea(actor)) return;
+        const auto* last = LastAnnouncement(actor);
+        if (!(last && last->claimed) && !Authority::IOwnArea(actor)) return;
         const auto now = Clock::now();
-        if (auto it = g_lastAnnounced.find(hostId); it != g_lastAnnounced.end() && now - it->second < kAnnounceEvery) return;
+        if (last && now - last->at < kAnnounceEvery) return;
 
         const uint32_t spawnForm = SpawnFormFor(actor);
         if (!spawnForm) return;   // nothing the others could copy: not claimed, area rules apply
-        g_lastAnnounced[hostId] = now;
-        g_ourClaimed.insert(hostId);
+        g_lastAnnounced[hostId] = { now, actor->GetHandle(), true };
         Network::CoopDynamicActorMsg msg{};
         msg.hostRefId = hostId;
         msg.spawnFormId = spawnForm;
@@ -283,7 +338,7 @@ namespace F4MP::DynamicActors
     bool IsOurCompanion(const RE::Actor* actor)
     {
         auto* ref = const_cast<RE::Actor*>(actor);   // the engine's getters aren't const
-        if (!ref || ref == Player() || ref->IsDisabled()) return false;
+        if (!ref || ref == Player() || ref->IsDeleted() || ref->IsDisabled()) return false;
         // Bodies and copies of others' companions. Not the workshop rule: a companion sent to a settlement
         // keeps its workbench link and is still a companion when it comes along.
         if (IsCoopActor(ref) || IsPendingCopy(actor->GetFormID())) return false;
@@ -293,16 +348,23 @@ namespace F4MP::DynamicActors
 
     void AnnounceCompanion(RE::Actor* actor)
     {
-        if (!actor) return;
+        if (!IsOurCompanion(actor)) return;
         const uint32_t fid = actor->GetFormID();
         const auto now = Clock::now();
-        if (auto it = g_lastAnnounced.find(fid); it != g_lastAnnounced.end() && now - it->second < kAnnounceEvery) return;
+        const auto* last = LastAnnouncement(actor);
+        if (last && now - last->at < kAnnounceEvery) return;
         // A unique companion's own record (Piper, Dogmeat): placeatme makes a second one of them.
         const uint32_t spawnForm = SpawnFormFor(actor);
         if (!spawnForm) return;
-        if (!g_lastAnnounced.contains(fid))
-            REX::INFO("[Dynamic] our companion {:#x} is shown to the others (copies from {:#x})", fid, spawnForm);
-        g_lastAnnounced[fid] = now;
+        if (!last) {
+            // An old save can contain a runtime follower without any surviving proof
+            // of its origin. Do not infer ownership from a shared NPC base or FF ID.
+            if (fid >= kRuntimeIdStart)
+                REX::INFO("[Dynamic] runtime companion {:#x} (from {:#x}) has no known copy handle, announcing locally", fid, spawnForm);
+            else
+                REX::INFO("[Dynamic] our companion {:#x} is shown to the others (copies from {:#x})", fid, spawnForm);
+        }
+        g_lastAnnounced[fid] = { now, actor->GetHandle(), last && last->claimed };
         Network::CoopDynamicActorMsg msg{};
         msg.hostRefId = fid;   // a placed reference here (not a runtime ID): the others take it as a companion
         msg.spawnFormId = spawnForm;
@@ -312,7 +374,13 @@ namespace F4MP::DynamicActors
         Network::NetworkClient::GetInstance().SendPacket(Network::MessageType::CoopDynamicActor, &msg, sizeof(msg));
     }
 
-    bool IsCompanionKey(uint32_t ownerId, uint32_t ownerFormId) { return g_companionKeys.contains(Key(ownerId, ownerFormId)); }
+    bool IsCompanionKey(uint32_t ownerId, uint32_t ownerFormId)
+    {
+        const auto key = Key(ownerId, ownerFormId);
+        if (g_companionKeys.contains(key)) return true;
+        auto it = g_map.find(key);
+        return it != g_map.end() && it->second.companion && CurrentActor(it->second.fid, it->second.handle);
+    }
 
     void BlockActivationOf(RE::TESObjectREFR* ref) { BlockActivation(ref); }
 
@@ -341,12 +409,33 @@ namespace F4MP::DynamicActors
         return it == g_map.end() ? nullptr : CurrentActor(it->second.fid, it->second.handle);
     }
 
-    bool IsMirrorCopy(uint32_t localFormId)
+    void ConfirmCompanion(uint32_t ownerId, uint32_t ownerRefId, RE::Actor* copy)
     {
-        return MappedKey(localFormId) || Retired(localFormId) || IsPendingCopy(localFormId);
+        // An FF announcement alone cannot tell a runtime follower from an encounter.
+        // Only the owner's companion flag on a matching live route may block activation.
+        const auto key = Key(ownerId, ownerRefId);
+        auto it = g_map.find(key);
+        if (!copy || it == g_map.end()) return;
+        auto& local = it->second;
+        if (local.blockQueued || Clock::now() < local.retryBlockAfter || CurrentActor(local.fid, local.handle) != copy) return;
+        if (!local.companion && ownerRefId >= kRuntimeIdStart)
+            REX::INFO("[Dynamic] confirmed player {} runtime companion {:#x} -> local {:#x}", ownerId, ownerRefId, local.fid);
+        local.companion = true;
+        local.blockQueued = BlockActivation(copy);
+        if (!local.blockQueued) local.retryBlockAfter = Clock::now() + std::chrono::seconds(1);
     }
 
-    bool IsOurAnnounced(uint32_t localFormId) { return g_ourClaimed.contains(localFormId) && !MappedKey(localFormId); }
+    bool IsMirrorCopy(uint32_t localFormId)
+    {
+        return WasCopy(localFormId) || IsPendingCopy(localFormId);
+    }
+
+    bool IsOurAnnounced(uint32_t localFormId)
+    {
+        auto it = g_lastAnnounced.find(localFormId);
+        return it != g_lastAnnounced.end() && it->second.claimed &&
+               CurrentActor(localFormId, it->second.handle) && !IsMirrorCopy(localFormId);
+    }
 
     bool OwnerOf(uint32_t localFormId, uint32_t& ownerId, uint32_t& ownerRefId)
     {
@@ -381,13 +470,16 @@ namespace F4MP::DynamicActors
             const auto handle = found ? found->GetHandle() : RE::ObjectRefHandle{};
             if (found && ann != g_announced.end() && ann->second.spawnFormId == g_flight.spawnFormId &&
                 handle && CurrentActor(found->GetFormID(), handle) == found) {
+                g_copyOrigins[found->GetFormID()] = handle;
+                g_lastAnnounced.erase(found->GetFormID());
                 found->InitiateDoNothingPackage();
                 found->StopCombat();
                 found->SetPosition(ann->second.pos, true);
                 found->SetHeading(ann->second.angleZ);
                 g_map[g_flight.key] = { found->GetFormID(), handle };
                 g_mappedLocal[found->GetFormID()] = g_flight.key;
-                if (g_companionKeys.contains(g_flight.key)) BlockActivation(found);
+                if (g_companionKeys.contains(g_flight.key))
+                    ConfirmCompanion(static_cast<uint32_t>(g_flight.key >> 32), static_cast<uint32_t>(g_flight.key), found);
                 REX::INFO("[Dynamic] player {} actor {:#x} -> local {:#x} (from {:#x})", g_flight.key >> 32,
                     static_cast<uint32_t>(g_flight.key), found->GetFormID(), ann->second.spawnFormId);
             } else if (ann != g_announced.end()) {
@@ -401,6 +493,10 @@ namespace F4MP::DynamicActors
         for (auto it = g_announced.begin(); it != g_announced.end();) {
             if (now - it->second.lastSeen > kForgetAfter) {
                 if (auto m = g_map.find(it->first); m != g_map.end()) {
+                    static unsigned expired = 0;
+                    if (++expired <= 30 || expired % 100 == 0)
+                        REX::INFO("[Dynamic] expired p{} {:#x} -> {:#x} after 15 s without an announcement",
+                            it->first >> 32, static_cast<uint32_t>(it->first), m->second.fid);
                     RemoveLocal(m->second);
                     g_mappedLocal.erase(m->second.fid);
                     g_map.erase(m);
@@ -416,15 +512,18 @@ namespace F4MP::DynamicActors
 
         // Our own announced actors that are gone: a reused runtime ID mustn't count as ours.
         for (auto it = g_lastAnnounced.begin(); it != g_lastAnnounced.end();) {
-            auto* a = Lookup<RE::Actor>(it->first);
-            if (!a || a->IsDeleted() || now - it->second > std::chrono::minutes(2)) { g_ourClaimed.erase(it->first); it = g_lastAnnounced.erase(it); }
+            if (now - it->second.at > std::chrono::minutes(2) || !CurrentActor(it->first, it->second.handle))
+                it = g_lastAnnounced.erase(it);
             else ++it;
         }
 
-        // 3. Start the next spawn (one at a time).
-        if (!g_inFlight) {
+        // 3. Only gate new placements. A live mirror that subsequently dies
+        // remains mapped for normal death handling and inventory sync.
+        if (!g_inFlight && !Explosions::Transitioning()) {
+            const auto space = Authority::LocalSpace();
             for (auto& [key, a] : g_announced) {
                 if (g_map.contains(key) || now < a.retryAfter) continue;
+                if (!ReadyToSpawn(key, a, space, now)) continue;
                 if (Dist2(a.pos, pl->GetPosition()) > Range::Loaded() * Range::Loaded()) continue;
                 g_flight = {};
                 g_flight.key = key;
@@ -446,7 +545,10 @@ namespace F4MP::DynamicActors
             s_lastSweep = now;
             std::vector<RE::Actor*> ghosts;
             ForEachRuntimeActor(Range::Loaded(), [&](RE::Actor* a) {
-                if (!IsCoopOwned(a) && !a->IsDisabled() && !g_ourClaimed.contains(a->GetFormID()) && !Authority::IOwnArea(a))
+                // A mod can create a legitimate runtime follower. It stays local
+                // when walking into another player's area, like a placed companion.
+                if (!IsCoopOwned(a) && !a->IsDisabled() && !IsOurAnnounced(a->GetFormID()) &&
+                    !Authority::IOwnArea(a) && !IsOurCompanion(a))
                     ghosts.push_back(a);
             });
             for (auto* a : ghosts) {
@@ -469,6 +571,12 @@ namespace F4MP::DynamicActors
         g_inFlight = false;
         g_flight = {};
         PruneCopies();
+        // Keep valid bindings, but never start a queued placement from another save.
+        std::erase_if(g_announced, [](const auto& item) {
+            if (g_map.contains(item.first)) return false;
+            g_companionKeys.erase(item.first);
+            return true;
+        });
     }
 
     void Reset()
@@ -479,12 +587,12 @@ namespace F4MP::DynamicActors
         g_announced.clear();
         g_companionKeys.clear();
         g_lastAnnounced.clear();
-        g_ourClaimed.clear();
         // Our own spawns we hid while another player ran the area: back in our world.
         for (const auto& [fid, handle] : g_suppressed)
             if (auto* a = CurrentActor(fid, handle); a && a->IsDisabled()) a->Enable(false);
         g_suppressed.clear();
-        g_retired.clear();
+        // Keep weak origin records for copies whose disable/delete has not settled.
+        PruneCopies();
         g_inFlight = false;
     }
 }

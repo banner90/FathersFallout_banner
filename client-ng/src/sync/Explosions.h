@@ -18,7 +18,8 @@ namespace F4MP::Explosions
 {
     void Tick();   // ~10/s while connected: looks for new explosions near our player
     void OnReceived(const Network::CoopExplosionMsg& m, std::chrono::steady_clock::time_point received);
-    RE::TESObjectREFR* ReplayMarker();  // reserved in main.cpp alongside body and NPC markers
+    inline constexpr unsigned kReplaySlots = 4;
+    RE::TESObjectREFR* ReplayMarker(unsigned slot);  // dedicated targets from the main thread's marker pool
     bool Transitioning();
     void Reset();  // save change, combat sync off or disconnected
 }

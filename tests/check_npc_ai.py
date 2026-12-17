@@ -21,6 +21,7 @@ assert 'DetachMirrorChannels' not in main+graph and 's.measured' not in graph
 assert '"player.placeatme %X 1", g_spawnBase' not in main
 assert '"%X.placeatme %X 1", marker->GetFormID(), g_spawnBase' in main
 cpp = r'''
+#include <algorithm>
 #include <atomic>
 #include <vector>
 #include <deque>
@@ -248,8 +249,8 @@ enum class MessageType{CoopQuestSnapshotReq};
 struct CoopQuestSnapshotReqMsg{};
 void Send(MessageType,CoopQuestSnapshotReqMsg){}
 int sent=0,forwarded=0;
-void SendQuestStage(unsigned,uint16_t stage,bool,bool){if(!stage)++sent;else ++forwarded;}
-''' + block(coop,'void PollQuests()')+block(coop[coop.rindex('bool ApplyQuestStage('):],'bool ApplyQuestStage(')+r'''
+bool SendQuestStage(unsigned,uint16_t stage,bool,bool){if(!stage)++sent;else ++forwarded;return true;}
+''' + block(coop,'bool IsLocalCompanionStage(')+block(coop,'void PollQuests()')+block(coop[coop.rindex('bool ApplyQuestStage('):],'bool ApplyQuestStage(')+r'''
 bool receive(uint16_t current,uint16_t incoming){
     hostFlag=false;
     RE::TESQuest q{42,current};

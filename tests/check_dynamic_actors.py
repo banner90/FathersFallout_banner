@@ -2,7 +2,13 @@
 from pathlib import Path
 from msvc_check import run_check
 
-src = (Path(__file__).resolve().parents[1] / 'client-ng/src/sync/DynamicActors.cpp').read_text(encoding='utf-8')
+root = Path(__file__).resolve().parents[1] / 'client-ng/src'
+src = (root / 'sync/DynamicActors.cpp').read_text(encoding='utf-8')
+network = (root / 'network/NetworkClient.cpp').read_text(encoding='utf-8')
+header = (root / 'network/NetworkClient.h').read_text(encoding='utf-8')
+state = header[header.index('constexpr uint8_t kNpcWeaponDrawn'):header.index('\n};', header.index('struct NpcStateMsg {'))+3]
+lookup = network[network.index('bool NetworkClient::TryGetRemoteNpc('):
+                 network.index('std::unordered_map<uint64_t, NpcStateMsg> NetworkClient::GetRemoteNpcs()')]
 
 
 def section(start, stop):
@@ -11,11 +17,13 @@ def section(start, stop):
 
 
 cpp = r"""
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -38,6 +46,8 @@ struct TESNPC : TESForm {
     TESForm* baseTemplateForm=nullptr;
     TESNPC* face=this;
     TESNPC* GetRootFaceNPC() {return face;}
+    bool IsFemale() {return false;}
+    bool IsPreset() {return false;}
 };
 struct Entry { TESForm* form; };
 struct TESLevCharacter : TESForm {
@@ -47,6 +57,9 @@ struct TESLevCharacter : TESForm {
     int baseListCount=0,scriptListCount=0;
 };
 struct Actor;
+using TESObjectREFR = Actor;
+struct TESFaction : TESForm {using TESForm::TESForm;};
+struct BGSKeyword : TESForm {using TESForm::TESForm;};
 struct ObjectRefHandle {
     std::weak_ptr<Actor> weak;
     auto get() const {return weak.lock();}
@@ -54,6 +67,7 @@ struct ObjectRefHandle {
 };
 struct Actor : TESForm, std::enable_shared_from_this<Actor> {
     TESNPC* base;
+    NiPoint3 pos{};
     bool deleted=false,disabled=false,touched=false;
     Actor(uint32_t id,TESNPC* source):TESForm(id),base(source){}
     ObjectRefHandle GetHandle() {return {weak_from_this()};}
@@ -68,39 +82,132 @@ struct Actor : TESForm, std::enable_shared_from_this<Actor> {
     void MarkAsDeleted() {deleted=touched=true;}
     void InitiateDoNothingPackage() {touched=true;}
     void StopCombat() {touched=true;}
-    void SetPosition(NiPoint3,bool) {touched=true;}
+    void SetPosition(NiPoint3 p,bool) {pos=p;touched=true;}
     void SetHeading(float) {touched=true;}
     NiPoint3 GetPosition() {return {};}
+    float GetHeading() {return 0;}
+    Actor* GetLinkedRef(BGSKeyword*) {return nullptr;}
+    bool companion=false;
+    bool IsInFaction(TESFaction*) {return companion;}
 };
-struct Console {static void ExecuteCommand(const char*){}};
+struct Console {static inline int commands=0;static void ExecuteCommand(const char*){++commands;}};
 }
 namespace REX {
 template<class... T> void INFO(T...) {}
 template<class... T> void WARN(T...) {}
 }
 namespace Range {float Loaded() {return 1000.f;}}
-namespace Authority {bool IOwnArea(RE::Actor*) {return true;}}
+namespace Explosions {bool loading=false; bool Transitioning(){return loading;}}
+namespace Authority {
+bool ours=true;
+uint32_t LocalSpace(){return 60;}
+bool IOwnArea(RE::Actor*) {return ours;}
+bool HostAreaKnown() {return true;}
+}
+namespace Network {
+""" + state + r"""
+enum class MessageType { CoopDynamicActor };
+struct CoopDynamicActorMsg {
+    uint32_t hostRefId, spawnFormId;
+    float x,y,z,angleZ;
+};
+std::vector<CoopDynamicActorMsg> sent;
+struct NetworkClient {
+    std::mutex m_remoteMutex;
+    struct Peer {uint32_t cellId;};
+    std::unordered_map<uint32_t,Peer> m_remotePlayers;
+    std::unordered_map<uint64_t,std::chrono::steady_clock::time_point> m_npcLastSeen;
+    std::unordered_map<uint64_t,NpcStateMsg> m_remoteNpcs;
+    bool TryGetRemoteNpc(uint64_t,uint32_t,std::chrono::steady_clock::time_point,NpcStateMsg&);
+    static NetworkClient& GetInstance() {static NetworkClient n;return n;}
+    void SendPacket(MessageType, CoopDynamicActorMsg* msg, size_t) {sent.push_back(*msg);}
+};
+""" + lookup + r"""
+}
+uint32_t GetPlayerIdForBody(uint32_t) {return 0;}
 constexpr uint32_t kRuntimeIdStart=0xff000000;
 RE::Actor* Player() {static RE::Actor player(0x14,nullptr);return &player;}
 std::vector<RE::Actor*> nearby;
 template<class F> void ForEachRuntimeActor(float,F fn) {for(auto* a:nearby) fn(a);}
-void BlockActivation(RE::Actor*){}
+int blocks=0;
+bool vmReady=true;
+bool BlockActivation(RE::Actor*){++blocks;return vmReady;}
+RE::Actor* Resolve(uint32_t, uint32_t);
 """ + section('using Clock =', 'RE::PlayerCharacter* Player()') + r"""
-bool IsCoopOwned(RE::Actor* a) {return MappedKey(a->id) || Retired(a->id);}
-""" + section('float Dist2(', '// Player bodies, test dummies') + section(
-    'bool MatchesSpawn(', 'RE::TESFaction* CompanionFaction(') + section(
-    'void RemoveLocal(', '\n    }\n\n    void HostAnnounce(') + src[src.index(
-    'void OnAnnounce('):].rsplit('\n}', 1)[0] + r"""
+""" + section('float Dist2(', 'template <class F>') + section(
+    'uint32_t SpawnFormFor(', 'bool BlockActivation(') + section(
+    'void RemoveLocal(', '\n    }\n\n    void HostAnnounce(') + section(
+    'void HostAnnounce(', 'void BlockActivationOf(') + src[src.index(
+    'RE::Actor* ResolveNpc('):].rsplit('\n}', 1)[0] + r"""
 int main() {
     using namespace std::chrono_literals;
     constexpr uint32_t owner=39,remote=0xff003da2,local=0xff002fbc;
     const auto key=Key(owner,remote);
     RE::TESNPC expected(0x1c2691),other(0x123456),temp(0xff123456);
+    // Area suppression must leave a legitimate runtime follower alone even
+    // when another game runs that area. A normal unclaimed encounter is hidden.
+    RE::TESFaction faction(0x23c01);
+    auto custom=std::make_shared<RE::Actor>(local+4,&expected);
+    auto extraNpc=std::make_shared<RE::Actor>(local+5,&expected);
+    custom->companion=true;
+    nearby={custom.get(),extraNpc.get()};
+    Authority::ours=false;
+    ClientTick();
+    assert(!custom->touched && extraNpc->disabled);
+    Reset();
+    assert(!extraNpc->disabled);
+    Authority::ours=true;
+    nearby.clear();
+    auto& net=Network::NetworkClient::GetInstance();
+    auto receive=[&](bool dead=false, float hp=30.f, uint8_t flags=Network::kNpcLifeKnown){
+        Network::NpcStateMsg msg{};
+        msg.ownerId=owner;msg.formId=remote;msg.isDead=dead;msg.flags=flags;msg.health=hp;msg.x=321;
+        net.m_remoteNpcs[key]=msg;
+        net.m_npcLastSeen[key]=Clock::now();
+    };
+    // Receiving an announcement cannot by itself justify a placement. The state may
+    // belong to a different player with the same FF id or to a previous placement.
+    net.m_remotePlayers[owner]={60};
+    auto announce=[&](){OnAnnounce(owner,remote,expected.id,0,0,0,0);};
+    auto& commands=RE::Console::commands;
+    auto skip=[&](){
+        const auto n=commands;
+        ClientTick();
+        assert(!g_inFlight && commands==n && !Resolve(owner,remote));
+    };
+    announce(); skip();
+    net.m_npcLastSeen[Key(owner+1,remote)]=Clock::now();
+    net.m_remoteNpcs[Key(owner+1,remote)].health=100;
+    skip();
+    receive();net.m_npcLastSeen[key]=g_announced.at(key).lastSeen-1ms;skip();
+    g_announced.at(key).lastSeen-=4s;
+    net.m_npcLastSeen[key]=Clock::now()-2s;skip();
+    receive();net.m_remotePlayers[owner]={12};skip();
+    net.m_remotePlayers.erase(owner);skip();
+    net.m_remotePlayers[owner]={60};
+    Explosions::loading=true;skip();Explosions::loading=false;
+    net.m_remoteNpcs[key].x=1200;skip();  // latest state outside loaded range
+    receive(false,10,Network::kNpcLifeKnown|Network::kNpcLifePending);skip();
+    receive(false,0);skip();
+    receive(true,100,0);skip();  // legacy ambiguous death
+    for(float hp:{-7.1f,-695.9f,100.f,-1.5f}){
+        announce();receive(true,hp);skip();
+        g_announced.at(key).lastSeen-=16s;skip();
+        assert(!g_announced.contains(key));
+    }
+    // A fresh live/down packet lets a previously skipped key spawn again.
+    announce();receive(true,100);skip();
+    receive(false,0,Network::kNpcLifeKnown|Network::kNpcDown|Network::kNpcCompanion);
+    ClientTick();assert(g_inFlight);
+    OnGameLoaded();skip();
+    assert(!g_announced.contains(key));
+    Reset();
     auto place=[&]() {
         auto resident=std::make_shared<RE::Actor>(local+1,&expected);
         auto unrelated=std::make_shared<RE::Actor>(local+2,&other);
         nearby={resident.get()};
-        OnAnnounce(owner,remote,expected.id,0,0,0,0);
+        announce();
+        receive();
         ClientTick();
         assert(g_inFlight);
         auto a=std::make_shared<RE::Actor>(local,&expected);
@@ -110,7 +217,7 @@ int main() {
         ClientTick();
         nearby.clear();
         assert(!unrelated->touched && !resident->touched);
-        assert(Resolve(owner,remote)==a.get() && IsMirrorCopy(local));
+        assert(Resolve(owner,remote)==a.get() && IsMirrorCopy(local) && a->pos.x==321);
         uint32_t id=0,form=0;
         assert(OwnerOf(local,id,form) && id==owner && form==remote);
         return a;
@@ -127,22 +234,126 @@ int main() {
         assert(!fresh->touched && !fresh->deleted);
     }
     auto present=place();
+    // The copy existed in combat. Death must not unbind the corpse from its inventory.
+    const int beforeDeath=commands;
+    announce();receive(true,-1.5f);
+    ClientTick();
+    assert(Resolve(owner,remote)==present.get() && !present->disabled && !present->deleted);
+    assert(commands==beforeDeath);
     g_announced.at(key).lastSeen-=16s;
     ClientTick();
     assert(present->deleted && present->disabled && !Resolve(owner,remote));
+    announce();receive(true,-1.5f);skip();  // expiry followed by the same corpse
     auto replacement=std::make_shared<RE::Actor>(local,&expected);
     assert(!IsMirrorCopy(local));
-    OnAnnounce(owner,remote,expected.id,0,0,0,0);
-    ClientTick();
+    announce();receive();
+    ClientTick();assert(g_inFlight);
     g_flight.at-=1s;
     nearby={replacement.get()};
     OnGameLoaded();
     assert(!g_inFlight);
+    skip();
+    announce();receive();
     ClientTick(); // new snapshot includes the resident already in the loaded save
     g_flight.at-=1s;
     ClientTick();
     Reset();
     assert(!replacement->touched && !MappedCount());
+
+    // A static companion is mirrored on a peer. Its copy can outlive the 15-second
+    // announcement expiry and still appear enabled with the companion faction.
+    RE::TESNPC base(0x2740e);
+    constexpr uint32_t npc=0x2a8a7, mirror=0xff0042fa;
+    auto original=std::make_shared<RE::Actor>(npc,&base);
+    original->companion=true;
+    auto copy=std::make_shared<RE::Actor>(mirror,&base);
+    copy->companion=true;
+    nearby.clear();
+    OnAnnounce(69,npc,base.id,0,0,0,0);
+    ClientTick();
+    assert(g_inFlight && IsMirrorCopy(mirror) && !IsOurCompanion(copy.get()));
+    nearby={copy.get()};
+    g_flight.at-=1s;
+    ClientTick();
+    assert(Resolve(69,npc)==copy.get() && blocks==1);
+    ConfirmCompanion(69,npc,copy.get());
+    assert(blocks==1);
+    auto noEcho=[&]() {
+        if(IsOurCompanion(copy.get())) AnnounceCompanion(copy.get());
+        else HostAnnounce(copy.get());
+        assert(Network::sent.empty() && !IsOurAnnounced(mirror));
+        assert(IsMirrorCopy(mirror) && !IsOurCompanion(copy.get()));
+    };
+    noEcho();
+    AnnounceCompanion(copy.get()); // direct calls must also refuse a known copy
+    assert(Network::sent.empty());
+    g_announced.at(Key(69,npc)).lastSeen-=16s;
+    ClientTick();
+    assert(copy->deleted && !Resolve(69,npc));
+    copy->disabled=false;
+    ClientTick();
+    noEcho();
+    Reset();
+    copy->deleted=false;  // same weak identity active again, even across a load
+    OnGameLoaded();
+    noEcho();
+
+    // Neither a base nor a recycled number makes a local companion a copy.
+    auto localMod=std::make_shared<RE::Actor>(mirror,&base);
+    localMod->companion=true;
+    assert(!IsMirrorCopy(mirror) && IsOurCompanion(localMod.get()));
+    assert(IsOurCompanion(original.get()));
+    AnnounceCompanion(original.get());
+    AnnounceCompanion(localMod.get());
+    assert(Network::sent.size()==2 && Network::sent[0].hostRefId==npc &&
+           Network::sent[1].hostRefId==mirror && !localMod->touched);
+    Reset();
+    auto localNpc=std::make_shared<RE::Actor>(mirror,&base);
+    HostAnnounce(localNpc.get());
+    assert(Network::sent.size()==3 && IsOurAnnounced(mirror));
+    auto respawn=std::make_shared<RE::Actor>(mirror,&base);
+    assert(!IsOurAnnounced(mirror));
+    Authority::ours=false;
+    HostAnnounce(respawn.get());
+    assert(Network::sent.size()==3);
+    Authority::ours=true;
+    Reset();
+
+    // An FF source can be a legitimate remote companion or just a random
+    // encounter. Block only the actual mapped companion and retry a failed call.
+    auto follower=place();
+    assert(!IsCompanionKey(owner,remote));
+    ConfirmCompanion(owner,remote,localMod.get());
+    ConfirmCompanion(owner+1,remote,follower.get());
+    assert(blocks==1 && !IsCompanionKey(owner,remote));
+    vmReady=false;
+    ConfirmCompanion(owner,remote,follower.get());
+    ConfirmCompanion(owner,remote,follower.get());
+    assert(blocks==2 && IsCompanionKey(owner,remote));
+    vmReady=true;
+    g_map.at(key).retryBlockAfter-=2s;
+    ConfirmCompanion(owner,remote,follower.get());
+    ConfirmCompanion(owner,remote,follower.get());
+    assert(blocks==3);
+
+    // Losing a form lookup must break the route, not erase origin while the
+    // handle survives. A new instance under the same number is independent.
+    RE::TESForm::forms.erase(local);
+    OnGameLoaded();
+    assert(!Resolve(owner,remote) && !IsCompanionKey(owner,remote));
+    RE::TESForm::forms[local]=follower.get();
+    follower->companion=true;
+    assert(!IsOurCompanion(follower.get()) && IsMirrorCopy(local));
+    HostAnnounce(follower.get());
+    assert(Network::sent.size()==3);
+    auto ordinary=place();
+    assert(!IsCompanionKey(owner,remote) && blocks==3);
+    ConfirmCompanion(owner,remote,follower.get());
+    assert(!IsCompanionKey(owner,remote) && blocks==3);
+    ConfirmCompanion(owner,remote,ordinary.get());
+    assert(IsCompanionKey(owner,remote) && blocks==4);
+    Reset();
+    assert(!IsCompanionKey(owner,remote));
 
     RE::Actor candidate(local+3,&temp);
     assert(!MatchesSpawn(&candidate,&expected));
@@ -158,7 +369,7 @@ int main() {
     RE::Entry* extra=&donor;
     list.scriptAddedLists=&extra; list.scriptListCount=1;
     assert(MatchesSpawn(&candidate,&list));
-    puts("PASS dynamic copy identity, timeout, reset, load and placement filters");
+    puts("PASS dynamic copy identity, no dead spawns, retained corpses, expiry, no echo, activation, reset, load and placement filters");
 }
 """
 

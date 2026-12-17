@@ -52,6 +52,10 @@ jobs:
           persist-credentials: false
       - name: Check handoff, player bodies and quest polling
         run: python -B tests/check_npc_ai.py
+      - name: Keep follower recruitment and dismissal local
+        run: python -B tests/check_companion_quests.py
+      - name: Check corpse and container replies during loot transfers
+        run: python -B tests/check_container_snapshots.py
       - name: Check NPC state relay compatibility
         run: python -B tests/check_npc_wire.py
       - name: Check dynamic NPC reference identity
@@ -76,6 +80,8 @@ jobs:
         run: python -B tests/check_host_travel.py
       - name: Check delayed and duplicate explosion events
         run: python -B tests/check_explosion_sync.py
+      - name: Check native animation without extra spine updates
+        run: python -B tests/check_spine_guard.py
       - uses: xmake-io/github-action-setup-xmake@v1
         with:
           xmake-version: '3.1.3'
@@ -93,8 +99,8 @@ jobs:
             $dest = if ($file.EndsWith('.dll')) { '../dist/client' } else { '../dist/symbols' }
             Copy-Item -LiteralPath $match[0].FullName -Destination $dest
           }
-      - name: Verify and package the 0.30.7 test client
-        if: github.ref == 'refs/heads/release/coop-relay-test-0.30.7'
+      - name: Verify and package the 0.30.8 test client
+        if: github.ref == 'refs/heads/release/coop-relay-test-0.30.8'
         shell: pwsh
         run: |
           $dll = 'dist/client/F4MPClient.dll'
@@ -104,8 +110,9 @@ jobs:
               [BitConverter]::ToUInt16($data, $pe + 4) -ne 0x8664 -or
               !([BitConverter]::ToUInt16($data, $pe + 22) -band 0x2000)) { throw 'Expected x64 DLL' }
           $strings = [Text.Encoding]::ASCII.GetString($data)
-          foreach ($mark in 'F4SEPlugin_Load','F4SEPlugin_Version','Coop Relay 0.30.7 (modified, test)','blocked removal burst','local power armor activation',
-              '[Explosions] dropped','[Travel] cancelled trip','[Network] connection closed:') {
+          foreach ($mark in 'F4SEPlugin_Load','F4SEPlugin_Version','Coop Relay 0.30.8 (modified, test)','blocked removal burst','local power armor activation',
+              '[Explosions] dropped','[Travel] cancelled trip','[Network] connection closed:',
+              '[Body] PA outfit','armor still differs after retries','[AimHook] extra spine pose disabled') {
             if (!$strings.Contains($mark)) { throw "Missing $mark" }
           }
           $hash = (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -115,21 +122,26 @@ jobs:
           $credits = (Get-Content -Raw -LiteralPath NOTICE) -split "CREDITS\r?\n-+\r?\n", 2
           if ($credits.Count -ne 2) { throw 'Missing credits' }
           @"
-          Coop Relay 0.30.7 (modified, test) | Windows x64
+          Coop Relay 0.30.8 (modified, test) | Windows x64
           Unofficial test client by banner90 for Update 30
 
           请使用问题发生前的独立测试存档。旧档丢失的建筑和已删除的机架不会自动恢复。
           退出游戏和启动器。备份原 DLL、.fos 及同名 .f4se，保留原有依赖和 INI。
           所有测试玩家把 F4MPClient.dll 同时替换到启动器的 mod 目录和游戏的 Data\F4SE\Plugins 目录。
-          如配置了 PluginsDir，请以自定义目录为准。进入游戏按 F1 确认 0.30.7。
-          无需先装 0.30.6。独立服务器沿用 0.30.1。回退时恢复两份 DLL 和配对存档。
+          如配置了 PluginsDir，请以自定义目录为准。进入游戏按 F1 确认 0.30.8。
+          无需先装 0.30.7。独立服务器沿用 0.30.1。回退时恢复两份 DLL 和配对存档。
 
-          测试时请全员更新。旧客户端仍可能回放或重复发送旧事件。
-          传送和进出室内后检查血量、落点，以及场景稳定后发生的爆炸是否正常同步。过期、位置未确认或相距过远的爆炸会被跳过。
+          同一局请使用同一个测试包。容器清单增加了请求编号和接收人，混用旧客户端仍可能导致道具刷新。
+          尝试连续拾取同一具尸体的物品，关闭再打开，并查看双方 [Loot] 日志。多人同时抢同一件物品仍可能重复获得。
+          尚未在本机出现就已死亡的动态 NPC 不再补生成，晚到的玩家可能看不到这些尸体。
+          测试队友招募或解散随从后自己的随从是否保持不变。部分含随从操作的剧情阶段需各自完成。
+          传送到房主后核对实际落点和抵达提示。进出室内后检查血量，以及场景稳定后连续发生的爆炸是否同步。过期、位置未确认或相距过远的爆炸会被跳过。
           断线后传送请求应取消。网络恢复后可用 F1 的 Play together 重新加入。
           请保留出问题时的 Coop Relay.log，记录时间和房主。重启一次后查看 Coop Relay-previous.log。
-          工坊、动力装甲和 NPC 的改动沿用 0.30.6。连续拆除超过 8 件可能被整批忽略。
-          队友可能显示普通衣着，不会再为远端穿脱生成可操作的机架。用真实机架测试本机穿脱。
+          请让队友穿动力装甲后再靠近，检查镜像能否显示之前的普通衣服或 111 号避难所服，脱甲后应恢复真实穿着。
+          只给随从换衣，再离开同步范围至少 15 秒并返回。对比双方 [Dynamic] 和 [NpcGear] 记录，观察是否出现重复或缺衣。
+          随从穿动力装甲时镜像保留现有衣着。旧档内无法确认来源的副本仍可能存在，本版不会自动清除。
+          默认使用原生动画，队友上身俯仰可能不够准确。工坊连续拆除超过 8 件仍可能被整批忽略。
 
           Source $source
           Build $build
@@ -141,7 +153,7 @@ jobs:
           "F4MPClient.dll SHA-256 $hash" >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ github.ref == 'refs/heads/release/coop-relay-test-0.30.7' && 'CoopRelay-0.30.7-test-client-win64' || 'client' }}
+          name: ${{ github.ref == 'refs/heads/release/coop-relay-test-0.30.8' && 'CoopRelay-0.30.8-test-client-win64' || 'client' }}
           path: dist/client
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
@@ -160,7 +172,8 @@ jobs:
       github.ref != 'refs/heads/release/coop-relay-test-0.30.4' &&
       github.ref != 'refs/heads/release/coop-relay-test-0.30.5' &&
       github.ref != 'refs/heads/release/coop-relay-test-0.30.6' &&
-      github.ref != 'refs/heads/release/coop-relay-test-0.30.7'
+      github.ref != 'refs/heads/release/coop-relay-test-0.30.7' &&
+      github.ref != 'refs/heads/release/coop-relay-test-0.30.8'
     runs-on: windows-2022
     timeout-minutes: 65
     steps:

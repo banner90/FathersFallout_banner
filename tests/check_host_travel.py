@@ -164,7 +164,7 @@ int main() {
     FakeClock::t += 2s; assert(GoToHost()); EndTrip(stale);
     assert(!CurrentTrip(stale) && TravelBusy()); tick();
     assert(commands.size() == 1 && !arrivals);
-    FakeClock::t += 2s; tick(); assert(commands.size() == 4 && arrivals == 1);
+    FakeClock::t += 2s; tick(); assert(!arrivals); tick(); assert(commands.size() == 4 && arrivals == 1);
     for (size_t i : {2, 3, 4}) {
         start(); dropAfter = i; FakeClock::t += 2s; tick(); tick();
         assert(commands.size() == i && !arrivals);
@@ -179,10 +179,25 @@ int main() {
     setup(); g_travelOnJoin = true; settled = false; net.peers[67].cellId = 12; tick();
     assert(commands.empty()); settled = true; tick(); tick();
     assert(commands.size() == 1 && commands[0] == "coc TestRoom");
-    FakeClock::t += 2s; localSpace = 12; player.pos = {18929,1389,776}; tick();
+    FakeClock::t += 2s; localSpace = 12; player.pos = {18929,1389,776}; tick(); tick();
     assert(commands.size() == 4 && arrivals == 1);
     setup(); g_travelOnJoin = true; downed = true; tick(); assert(!TravelBusy());
     assert(GoToHost(false)); downed = false; tick(); assert(commands.size() == 1);
+
+    // A rejected world change cannot suppress explosions for six minutes.
+    setup(); net.peers[67].cellId=12; tick(); assert(GoToHost()); tick();
+    loading=true; FakeClock::t+=95s; tick(); assert(TravelBusy());
+    loading=false; settled=false; tick(); assert(TravelBusy());
+    settled=true; FakeClock::t+=5s; tick(); assert(!TravelBusy() && !arrivals && commands.size()==1);
+    setup(); net.peers[67].cellId=12; tick(); assert(GoToHost()); tick();
+    FakeClock::t+=5s; tick(); assert(!TravelBusy() && !arrivals);
+
+    // No movement even though all three setpos commands ran.
+    setup(); net.peers[67].x=1000; tick(); assert(GoToHost()); tick();
+    FakeClock::t+=2s; tick(); tick(); assert(commands.size()==3 && TravelBusy() && !arrivals);
+    FakeClock::t+=3s; tick(); assert(!TravelBusy() && !arrivals && commands.size()==3);
+    start(); FakeClock::t+=2s; tick(); assert(!arrivals);
+    net.session=0; tick(); assert(!TravelBusy() && !arrivals);
     std::puts("Host travel: stalled loads, reconnects, stale requests, host/space changes, HUD, auto and respawn passed");
 }
 """

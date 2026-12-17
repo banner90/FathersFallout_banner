@@ -7,6 +7,8 @@
 #include "sync/Authority.h"
 #include "network/NetworkClient.h"
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -34,6 +36,7 @@ namespace F4MP::Explosions
             CoopExplosionMsg msg;
             Clock::time_point received;
             uint32_t marker = 0;  // nonzero only after a positioning pass
+            unsigned slot = kReplaySlots;
         };
 
         // A live reference is still the SAME event after 30 seconds. Weak handles
@@ -74,8 +77,13 @@ namespace F4MP::Explosions
         // use the previous marker location until the next frame, even across cells.
         void AdvanceReplay(const RE::NiPoint3& here, Clock::time_point now)
         {
-            while (!g_pending.empty()) {
-                auto& p = g_pending.front();
+            // Each event keeps its own marker through position verification. Even after
+            // firing, leave it in place for the remainder of this tick.
+            std::array<bool, kReplaySlots> busy{};
+            for (const auto& p : g_pending)
+                if (p.slot < kReplaySlots) busy[p.slot] = true;
+            for (auto it = g_pending.begin(); it != g_pending.end();) {
+                auto& p = *it;
                 const auto& m = p.msg;
                 const auto pos = Point(m);
                 const char* reason = nullptr;
@@ -88,25 +96,32 @@ namespace F4MP::Explosions
                     reason = "duplicate";
                 if (reason) {
                     Drop(m, reason, p.received);
-                    g_pending.pop_front();
+                    it = g_pending.erase(it);
                     continue;
                 }
                 auto* form = RE::TESForm::GetFormByID(m.explosionFormId);
                 if (!form || !form->As<RE::BGSExplosion>()) {
-                    g_pending.pop_front();
+                    it = g_pending.erase(it);
                     continue;
                 }
-                auto* marker = ReplayMarker();
-                if (!marker || marker->IsDisabled() || marker->IsDeleted()) return;
+                if (p.slot == kReplaySlots) {
+                    auto free = std::find(busy.begin(), busy.end(), false);
+                    if (free == busy.end()) { ++it; continue; }
+                    p.slot = static_cast<unsigned>(free - busy.begin());
+                    *free = true;
+                }
+                auto* marker = ReplayMarker(p.slot);
+                if (!marker || marker->IsDisabled() || marker->IsDeleted()) { ++it; continue; }
                 auto* base = marker->GetObjectReference();
                 const auto id = marker->GetFormID();
-                if (!base || base->GetFormID() != 0x3B || id < 0xFF000000u) return;
+                if (!base || base->GetFormID() != 0x3B || id < 0xFF000000u) { ++it; continue; }
                 char cmd[96];
                 if (Authority::SpaceOf(marker) != g_space) {
                     p.marker = 0;
                     std::snprintf(cmd, sizeof(cmd), "%X.moveto player", id);
                     RE::Console::ExecuteCommand(cmd);
-                    return;
+                    ++it;
+                    continue;
                 }
                 if (p.marker != id) {
                     auto move = [&](char axis, float v) {
@@ -117,10 +132,11 @@ namespace F4MP::Explosions
                     move('y', pos.y);
                     move('z', pos.z);
                     p.marker = id;
-                    return;
+                    ++it;
+                    continue;
                 }
                 const auto actual = marker->GetPosition();
-                if (!(Dist(actual, pos) <= 4.f)) return;  // wait, then expire instead of falling back to the player
+                if (!(Dist(actual, pos) <= 4.f)) { ++it; continue; }  // no fallback to the player
                 if (NetworkClient::GetInstance().ActiveSession() != g_session || Transitioning() ||
                     Authority::LocalSpace() != m.space || Clock::now() - p.received > kMaxAge) return;
 
@@ -130,8 +146,7 @@ namespace F4MP::Explosions
                 REX::INFO("[Explosions] player {} form {:08X} replayed at {:.0f} {:.0f} {:.0f} wanted {:.0f} {:.0f} {:.0f} age {} ms",
                     m.senderId, m.explosionFormId, actual.x, actual.y, actual.z, pos.x, pos.y, pos.z,
                     std::chrono::duration_cast<std::chrono::milliseconds>(now - p.received).count());
-                g_pending.pop_front();
-                return;  // the marker stays put until a later tick
+                it = g_pending.erase(it);
             }
         }
     }

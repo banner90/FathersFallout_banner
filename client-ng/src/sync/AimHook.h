@@ -17,10 +17,12 @@ namespace RE { class Actor; }
 namespace F4MP::AimHook
 {
     void Install();   // once, at game data ready
-    void SetTrace(bool a_on);
-    void ProbeDelta(std::uint32_t a_formId);   // test aid: log that actor's animation time steps   // [Debug] AimTrace: log where shots (bodies' and ours) hit
+    void SetTrace(bool a_on);   // [Debug] AimTrace: log where shots hit
+    void ProbeDelta(std::uint32_t a_formId);   // log that actor's animation time steps
     void InstallSpine(RE::Actor* a_anyBody);   // once, from the first body (its class's vtable)
-    void SetSpine(int a_mode, float a_scale);   // bridge f4mp:spine <0 off|1|2> <scale>
+    // Debug bridge only: f4mp:spine <0 off|1|2> <scale>. Off by default.
+    // Modes 1 and 2 run an additional scene update that can crash the game.
+    void SetSpine(int a_mode, float a_scale);
     // Main thread, every sync tick: the body's facing (rad, 0 = +Y) and look pitch (rad, + = down).
     void SetBodyAim(RE::Actor* a_body, float a_heading, float a_pitch);
     void Forget(RE::Actor* a_body);

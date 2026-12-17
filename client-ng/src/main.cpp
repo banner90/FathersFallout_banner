@@ -530,14 +530,14 @@ namespace F4MP
     // Invisible markers (XMarker) the walked NPCs path to, one each, moved to where the owner's copy stands.
     // placeatme's marker appears a frame later: one requested at a time, the newcomer near us taken.
     static std::vector<uint32_t> g_markerFree;
-    static std::unordered_map<uint32_t, uint32_t> g_npcMarker;   // local NPC -> its marker
+    static std::unordered_map<uint64_t, uint32_t> g_npcMarker;   // local NPC or reserved key -> its marker
     static std::unordered_set<uint32_t> g_markersKnown;          // ours, and markers that were there before a request
     static std::chrono::steady_clock::time_point g_markerAskedAt{};
 
     // Allocate through one pool so a replay never borrows the body or an NPC path target.
-    static constexpr uint32_t kReplayMarkerKey = 0xFFFFFFFFu;
+    static constexpr uint64_t kReplayMarkerKey = 1ULL << 32;  // outside the NPC FormID range
 
-    static RE::TESObjectREFR* MarkerFor(uint32_t a_npc)
+    static RE::TESObjectREFR* MarkerFor(uint64_t a_npc)
     {
         auto lookup = [](uint32_t id) { auto* f = id ? RE::TESForm::GetFormByID(id) : nullptr; return f ? f->As<RE::TESObjectREFR>() : nullptr; };
         if (auto it = g_npcMarker.find(a_npc); it != g_npcMarker.end()) {
@@ -551,7 +551,13 @@ namespace F4MP
         }
         auto* pl = RE::PlayerCharacter::GetSingleton();
         auto* tes = RE::TES::GetSingleton();
-        if (!pl || !tes || g_npcMarker.size() >= (a_npc ? 48u : 49u) + g_npcMarker.count(kReplayMarkerKey)) return nullptr;
+        if (!pl || !tes) return nullptr;
+        if (a_npc < kReplayMarkerKey) {
+            auto count = g_npcMarker.size();
+            for (unsigned slot = 0; slot < Explosions::kReplaySlots; ++slot)
+                count -= g_npcMarker.count(kReplayMarkerKey + slot);
+            if (count >= (a_npc ? 48u : 49u)) return nullptr;
+        }
         const auto now = std::chrono::steady_clock::now();
         auto scan = [&](bool a_take) {
             RE::TESObjectREFR* found = nullptr;
@@ -583,9 +589,9 @@ namespace F4MP
         return nullptr;
     }
 
-    RE::TESObjectREFR* Explosions::ReplayMarker()
+    RE::TESObjectREFR* Explosions::ReplayMarker(unsigned slot)
     {
-        return MarkerFor(kReplayMarkerKey);
+        return slot < kReplaySlots ? MarkerFor(kReplayMarkerKey + slot) : nullptr;
     }
 
     static void FreeMarker(uint32_t a_npc)
@@ -2988,8 +2994,9 @@ namespace F4MP
                 continue;
             // Disabled = not in our world (yet): story NPCs placed for later quests. Sending them made
             // a guest enable and pull them, which hung their game's load.
-            if (actor->IsDisabled())
-                continue;
+            if (actor->IsDisabled() || actor->IsDeleted()) continue;
+            // Skip the state packet as well as the spawn announcement for a remote copy.
+            if (fid >= DynamicActors::kRuntimeIdStart && DynamicActors::IsMirrorCopy(fid)) continue;
             // Runtime actor: FormIDs differ per machine, so clients get a spawn announcement and
             // map our ID to their copy (sync/DynamicActors).
             // Our companion: ours wherever we go; the others place a copy of it (sync/DynamicActors).
@@ -3270,6 +3277,7 @@ namespace F4MP
             // Their companion: only ever our copy of it (never the same NPC in our world, who may be ours).
             const bool companion = (s.flags & Network::kNpcCompanion) != 0;
             RE::Actor* actor = companion ? DynamicActors::Resolve(owner, fid) : DynamicActors::ResolveNpc(owner, fid);
+            if (companion && actor) DynamicActors::ConfirmCompanion(owner, fid, actor);
             // The same NPC is OUR companion here (both players took Dogmeat): ours runs with us, theirs is a copy.
             if (actor && DynamicActors::IsOurCompanion(actor)) {
                 if (auto tracked = g_drivenRefs.find(actor->GetFormID()); tracked != g_drivenRefs.end()) {
@@ -3598,6 +3606,8 @@ namespace F4MP
         uint64_t serial = 0;
         TravelClock::time_point since{};
         bool quiet = false, started = false;
+        bool verify = false;
+        float x = 0, y = 0, z = 0;
     };
     static std::atomic<bool> g_travelOnJoin{ true };
     static std::atomic<uint64_t> g_autoTravelSession{ 0 };
@@ -3763,10 +3773,34 @@ namespace F4MP
             if (!StartHostTravel(trip, target)) EndTrip(trip);
             return;
         }
-        if (elapsed < std::chrono::milliseconds(1500) || Authority::LocalSpace() != space) return;
+        if (Authority::LocalSpace() != space) {
+            // A failed coc/cow can leave the world playable without ever reaching the destination.
+            // Release travel-dependent sync promptly, but never cut off an active loading screen.
+            if (elapsed >= std::chrono::seconds(5) && SettledFor(5)) {
+                REX::INFO("[Travel] cancelled trip to host {}: destination not loaded", host);
+                EndTrip(trip);
+            }
+            return;
+        }
         auto* pl = RE::PlayerCharacter::GetSingleton();
         if (!pl) return;
         const auto me = pl->GetPosition();
+        if (trip.verify) {
+            // The console has no success result. Check our actual landing on a later tick.
+            // Compare with the position requested, as the host can already be running away.
+            const float dx = me.x - trip.x, dy = me.y - trip.y, dz = me.z - trip.z;
+            if (dx * dx + dy * dy + dz * dz <= 256.f * 256.f) {
+                if (!CurrentTrip(trip)) return;
+                REX::INFO("[FathersFallout] arrived next to the host ({:.0f} {:.0f} {:.0f})", me.x, me.y, me.z);
+                RE::SendHUDMessage::ShowHUDMessage("Coop Relay: you're next to the host", nullptr, false, false);
+                EndTrip(trip);
+            } else if (elapsed >= std::chrono::seconds(3) && SettledFor(1)) {
+                REX::INFO("[Travel] cancelled trip to host {}: landing not confirmed", host);
+                EndTrip(trip);
+            }
+            return;
+        }
+        if (elapsed < std::chrono::milliseconds(1500)) return;
         const float dx = me.x - target.x, dy = me.y - target.y;
         // Never step across the map, even if the host moved during the load.
         if (dx * dx + dy * dy > 12000.0f * 12000.0f) {
@@ -3788,9 +3822,13 @@ namespace F4MP
             RE::Console::ExecuteCommand(c.c_str());
         }
         if (!CurrentTrip(trip)) return;
-        REX::INFO("[FathersFallout] arrived next to the host ({:.0f} {:.0f} {:.0f})", x, y, target.z);
-        RE::SendHUDMessage::ShowHUDMessage("Coop Relay: you're next to the host", nullptr, false, false);
-        EndTrip(trip);
+        std::lock_guard l(g_travelLock);
+        if (g_requestedTrip.serial != trip.serial) return;
+        g_requestedTrip.verify = true;
+        g_requestedTrip.since = TravelClock::now();
+        g_requestedTrip.x = x;
+        g_requestedTrip.y = y;
+        g_requestedTrip.z = target.z + 20.0f;
     }
 
     // ---- Co-op characters: cached list + "create a new character" through the game's editor ----
@@ -4053,7 +4091,7 @@ namespace F4MP
     static void __stdcall RenderMenu()
     {
         auto& net = Network::NetworkClient::GetInstance();
-        ImGuiMCP::TextDisabled("Coop Relay 0.30.7 (modified, test)");
+        ImGuiMCP::TextDisabled("Coop Relay 0.30.8 (modified, test)");
         ImGuiMCP::TextDisabled("FathersFallout - Copyright (C) 2026 FatherLamb");
         ImGuiMCP::TextDisabled("F4MP - Copyright (C) 2020 Alin Octavian, Benjamin Kyd. Rework by Jous99.");
         Downed::RenderMenu();
@@ -4298,7 +4336,8 @@ namespace F4MP
         if (a_msg->type == F4SE::MessagingInterface::kPostLoadGame) {
             F4MP::CrashLog::Reassert();
             ResetHostTravel();
-            g_npcMarker.erase(kReplayMarkerKey);
+            for (unsigned slot = 0; slot < F4MP::Explosions::kReplaySlots; ++slot)
+                g_npcMarker.erase(kReplayMarkerKey + slot);
             F4MP::CrashLog::NoteGameLoaded();
             F4MP::Appearance::MarkLookDirty();   // another character may be loaded
             F4MP::Workshop::OnGameLoaded();
@@ -4364,7 +4403,7 @@ F4SE_PLUGIN_LOAD(const F4SE::LoadInterface* a_f4se)
 {
     const bool logReady = F4MP::CrashLog::KeepPreviousLog(a_f4se->GetSaveFolderName());
     F4SE::Init(a_f4se, { .log = logReady, .trampoline = true, .trampolineSize = 2048 });
-    REX::INFO("Coop Relay 0.30.7 (modified, test)");
+    REX::INFO("Coop Relay 0.30.8 (modified, test)");
     REX::INFO("FathersFallout - Copyright (C) 2026 FatherLamb");
     REX::INFO("F4MP - Copyright (C) 2020 Alin Octavian, Benjamin Kyd. Rework by Jous99. (GPL v3 + NOTICE)");
     REX::INFO("[FathersFallout] plugin loaded (CommonLibF4)");

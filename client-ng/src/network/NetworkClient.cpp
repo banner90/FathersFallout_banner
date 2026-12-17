@@ -425,6 +425,18 @@ std::unordered_map<uint32_t, PlayerPositionMsg> NetworkClient::GetRemotePlayers(
     return m_remotePlayers;
 }
 
+bool NetworkClient::TryGetRemoteNpc(uint64_t key, uint32_t space, std::chrono::steady_clock::time_point since, NpcStateMsg& out) {
+    std::lock_guard<std::mutex> lock(m_remoteMutex);
+    const auto peer = m_remotePlayers.find(static_cast<uint32_t>(key >> 32));
+    if (!space || peer == m_remotePlayers.end() || peer->second.cellId != space) return false;
+    const auto seen = m_npcLastSeen.find(key);
+    if (seen == m_npcLastSeen.end() || seen->second < since) return false;
+    const auto state = m_remoteNpcs.find(key);
+    if (state == m_remoteNpcs.end()) return false;
+    out = state->second;
+    return true;
+}
+
 std::unordered_map<uint64_t, NpcStateMsg> NetworkClient::GetRemoteNpcs() {
     std::lock_guard<std::mutex> lock(m_remoteMutex);
     // Forget NPCs the host hasn't sent for >3 s (out of range, or the host is gone).

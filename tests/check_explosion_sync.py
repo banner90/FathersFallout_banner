@@ -104,10 +104,16 @@ namespace RE {
         NiPoint3 GetPosition() const { return pos; }
         static PlayerCharacter* GetSingleton() { static PlayerCharacter p; return &p; }
     };
-    TESObjectREFR marker(markerId, &markerBase, {});
+    std::vector<TESObjectREFR> markers = [] {
+        std::vector<TESObjectREFR> result;
+        for (unsigned i = 0; i < F4MP::Explosions::kReplaySlots; ++i)
+            result.emplace_back(markerId + i, &markerBase, NiPoint3{});
+        return result;
+    }();
+    auto& marker = markers.front();
     std::deque<TESObjectREFR> refs;
     TESObjectREFR& add(NiPoint3 pos) {
-        return refs.emplace_back(markerId + 1 + uint32_t(refs.size()), &fx, pos);
+        return refs.emplace_back(markerId + F4MP::Explosions::kReplaySlots + uint32_t(refs.size()), &fx, pos);
     }
     namespace BSContainer { enum class ForEachResult { kContinue, kStop }; }
     struct TES {
@@ -123,21 +129,24 @@ namespace RE {
     // Console requests and the marker's observed coordinates are deliberately independent.
     namespace Console {
         unsigned moves = 0, axes = 0;
-        NiPoint3 wanted;
+        NiPoint3 goals[F4MP::Explosions::kReplaySlots]{};
+        auto& wanted = goals[0];
         std::vector<NiPoint3> played;
         void ExecuteCommand(const char* cmd) {
             unsigned id = 0, form = 0;
             char axis = 0;
             float value = 0;
-            assert(std::sscanf(cmd, "%x.", &id) == 1 && id == marker.id);
+            assert(std::sscanf(cmd, "%x.", &id) == 1 && id >= markerId && id - markerId < markers.size());
+            auto& target = markers[id - markerId];
+            auto& goal = goals[id - markerId];
             if (std::sscanf(cmd, "%x.setpos %c %f", &id, &axis, &value) == 3) {
                 assert(axis >= 'x' && axis <= 'z');
-                (axis == 'x' ? wanted.x : axis == 'y' ? wanted.y : wanted.z) = value;
+                (axis == 'x' ? goal.x : axis == 'y' ? goal.y : goal.z) = value;
                 ++axes;
             } else if (std::sscanf(cmd, "%x.placeatme %x", &id, &form) == 2) {
-                assert(form == effect && current == marker.world && !loading && net.session);
-                played.push_back(marker.pos);
-                add(marker.pos);
+                assert(form == effect && current == target.world && !loading && net.session);
+                played.push_back(target.pos);
+                add(target.pos);
             } else {
                 int end = 0;
                 std::sscanf(cmd, "%x.moveto player%n", &id, &end);
@@ -153,7 +162,7 @@ namespace F4MP::Authority {
 }
 namespace F4MP::Explosions {
     bool Transitioning() { return loading; }
-    RE::TESObjectREFR* ReplayMarker() { return markerReady ? &RE::marker : nullptr; }
+    RE::TESObjectREFR* ReplayMarker(unsigned slot) { return markerReady ? &RE::markers.at(slot) : nullptr; }
 }
 """ + code + r"""
 
@@ -174,8 +183,11 @@ void start() {
     RE::refs.clear();
     net.sent.clear();
     net.session = 1;
-    marker = RE::TESObjectREFR(markerId, &RE::markerBase, {});
-    player.pos = wanted = {};
+    for (unsigned i = 0; i < kReplaySlots; ++i) {
+        RE::markers[i] = RE::TESObjectREFR(markerId + i, &RE::markerBase, {});
+        goals[i] = {};
+    }
+    player.pos = {};
     moves = axes = 0;
     played.clear();
     current = space;
@@ -287,25 +299,39 @@ int main() {
     receive();
     receive(other);
     advance();
-    assert(axes == 3 && played.empty());
+    assert(axes == 6 && played.empty());
     marker.pos = wanted; marker.pos.z += 15;
+    RE::markers[1].pos = goals[1];
     advance();
-    assert(played.empty() && axes == 3);
+    assert(played.size() == 1 && axes == 6);
+    assert(played[0].x == other.x && played[0].y == other.y && played[0].z == other.z);
     marker.pos = wanted;
     advance();
-    assert(played.size() == 1 && axes == 3);
-    assert(played[0].x == first.x && played[0].y == first.y && played[0].z == first.z);
-    advance();
-    assert(axes == 6 && played.size() == 1);
-    advance();
-    assert(played.size() == 1);
-    marker.pos = wanted;
-    advance();
-    assert(played.size() == 2 && played[1].x == other.x && played[1].y == other.y && played[1].z == other.z);
+    assert(played.size() == 2 && axes == 6);
+    assert(played[1].x == first.x && played[1].y == first.y && played[1].z == first.z);
     auto echo = first; echo.x += 1; echo.senderId = 4;
     receive(echo);
     advance(320);
     assert(played.size() == 2 && axes == 6 && net.sent.empty());
+
+    // A full queue can drain within the original deadline, even with one stuck marker.
+    for (int stuck : {0, 1}) {
+        start();
+        for (int i = 0; i < 8; ++i) {
+            auto burst = first;
+            burst.x += 500 * i;
+            receive(burst);
+        }
+        for (int cycle = 0; cycle < 9; ++cycle) {
+            advance();
+            for (unsigned i = stuck; i < kReplaySlots; ++i) RE::markers[i].pos = goals[i];
+        }
+        assert(axes == 24 && played.size() == 8 - stuck && net.sent.empty());
+        for (int i = stuck; i < 8; ++i) {
+            const auto& point = played[i - stuck];
+            assert(point.x == first.x + 500 * i && point.y == first.y && point.z == first.z);
+        }
+    }
 
     // A small placement offset can put the live replay just outside the send radius.
     // Walking closer after the echo window expires must not turn it into a new event.

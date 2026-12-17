@@ -45,8 +45,8 @@ enum class MessageType : uint16_t {
     CoopNpcDamage = 62,             // client -> host: damage the client dealt to a host-owned NPC
     CoopContainerChange = 70,       // player -> all: items moved into/out of a world container
     CoopWorldRefTaken = 71,         // player -> all: world item picked up (disable it)
-    CoopContainerSnapshotReq = 72,  // client -> host: send me this container's contents
-    CoopContainerSnapshot = 73,     // host -> all: authoritative contents of a container
+    CoopContainerSnapshotReq = 72,  // opener -> owner, relayed to all
+    CoopContainerSnapshot = 73,     // owner -> opener, matched by requester and request ID
     CoopItemDropped = 74,           // player -> all: dropped an item on the ground (others place a copy)
     CoopDropTaken = 75,             // player -> all: picked up a dropped item (others remove their copy)
     CoopBuildPlaced = 76,           // player -> all: built a workshop object (others place a copy)
@@ -464,6 +464,7 @@ struct CoopContainerSnapshotReqMsg {
     uint32_t senderId;
     uint32_t containerFormId;
     uint32_t ownerId;        // as in CoopContainerChangeMsg
+    uint32_t requestId;      // nonzero, unique within the requesting client's lifetime
 };
 
 struct CoopContainerSnapshotMsg {
@@ -473,6 +474,9 @@ struct CoopContainerSnapshotMsg {
     uint16_t _pad;
     struct Entry { uint32_t itemFormId; int32_t count; } entries[96];
     uint32_t ownerId;        // as in CoopContainerChangeMsg
+    // The server broadcasts replies. Keep the old prefix and address this one to a single open.
+    uint32_t requesterId;
+    uint32_t requestId;
 };
 
 struct CoopQuestStageMsg {
@@ -763,6 +767,10 @@ public:
     // NPCs broadcast by their owners, keyed by (ownerId << 32 | formId): runtime FormIDs from
     // two different owners can be equal.
     std::unordered_map<uint64_t, NpcStateMsg> GetRemoteNpcs();
+
+    // Spawn announcements and unreliable NPC states arrive separately. Look up one
+    // fresh state in the owner's current space without copying the entire NPC table.
+    bool TryGetRemoteNpc(uint64_t key, uint32_t space, std::chrono::steady_clock::time_point since, NpcStateMsg& out);
 
     // Takes every pending co-op message (type >= CoopFirst). Call from the main thread.
     std::vector<CoopInboxItem> DrainCoopInbox();

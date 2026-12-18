@@ -1,3 +1,17 @@
+# Coop Relay · 内部联机测试中
+
+这是 banner90 基于 FatherLamb 的 FathersFallout Update 30 开发的非官方分支。目前正在进行多人实机验证，暂不提供公开安装包。0.30.1 至 0.30.3 的预发布包已撤下，历史标签和代码仍保留，供追溯使用。
+
+请勿把测试分支或自动构建当作推荐版本，也请勿用唯一存档参加测试。验证通过后，我们会在[本仓库的 Releases 页面](https://github.com/banner90/FathersFallout_banner/releases)提供经过验证的客户端、配套服务端信息及安装说明。
+
+**Internal multiplayer testing is underway.** Coop Relay is banner90's unofficial fork of FatherLamb's FathersFallout Update 30. We have withdrawn the 0.30.1 through 0.30.3 preview packages. The tags remain for reference. We will publish a tested client and matching server instructions after multiplayer verification. Keep separate test saves and avoid mixing client builds.
+
+---
+
+## 原项目说明 / Upstream README
+
+下方下载链接指向原作者的项目。The download links below refer to FatherLamb's upstream project.
+
 # FathersFallout
 
 **Online co-op for Fallout 4** - by FatherLamb (YouTube: FatherLamb)

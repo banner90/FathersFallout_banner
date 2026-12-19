@@ -1,12 +1,14 @@
-# Coop Relay 0.30.8 test branch
+# Coop Relay 0.30.9
 
-Unofficial modified Windows x64 client by banner90. For the published 0.30.3 Alpha, see the [release guide](RELEASE.md).
+Unofficial modified Windows x64 client by banner90.
 
-Use the **same test build on every PC** with the [0.30.1 dedicated server](https://github.com/banner90/FathersFallout_banner/releases/tag/v0.30.1-alpha). Container messages now identify the request and recipient. Older clients can still apply another player's reply. The server relays these messages unchanged and the NPC state packet remains 36 bytes. Back up the save and its matching .f4se file. Keep the DLL in the launcher’s mod folder and in Data/F4SE/Plugins identical. Check F1 for **Coop Relay 0.30.8 (modified, test)**.
+Use the **same client build on every PC** with the 0.30.1 dedicated server. Back up the save and its matching .f4se file. Keep the DLL in the launcher’s mod folder and in Data/F4SE/Plugins identical. Check F1 for **Coop Relay 0.30.9 (modified, test)**.
+
+Loot is shared. If a guest takes items from a fixed container before its contents arrive, the host confirms the removal before sending the remaining inventory. The server cannot arbitrate simultaneous pickups by two players.
 
 Use a separate test save from before the problem. The client cannot restore lost buildings or repair an existing save that points to a deleted power armor frame.
 
-- Loot a corpse in quick succession, close and reopen it, and check both inventories and the [Loot] records. Taking or depositing an item invalidates pending replies. The server still cannot arbitrate simultaneous pickups by two players.
+- Loot a corpse in quick succession, close and reopen it, and check both inventories and the [Loot] records. Taking or depositing an item invalidates the opening reply.
 - Approach a fight in progress, then return after it ends. A new runtime NPC copy waits for current life information from its owner. Late arrivals may miss corpses that were already dead. A copy seen alive can still die locally.
 - Recruit or dismiss a companion while another player has their own follower. Rejoin and compare both parties. Each player must complete the filtered recruitment and dismissal stages locally, including any story actions in those stages. Existing changes to a save remain in place.
 - Approach a player who has already entered power armor. Re-enter the area and check the ordinary outfit on their mirror. The client uses their last compatible clothing for slot 33, or a Vault 111 suit if none is known. Check [Body] PA outfit. Leave the frame and change clothes again.

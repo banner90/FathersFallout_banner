@@ -4091,7 +4091,7 @@ namespace F4MP
     static void __stdcall RenderMenu()
     {
         auto& net = Network::NetworkClient::GetInstance();
-        ImGuiMCP::TextDisabled("Coop Relay 0.30.8 (modified, test)");
+        ImGuiMCP::TextDisabled("Coop Relay 0.30.9 (modified, test)");
         ImGuiMCP::TextDisabled("FathersFallout - Copyright (C) 2026 FatherLamb");
         ImGuiMCP::TextDisabled("F4MP - Copyright (C) 2020 Alin Octavian, Benjamin Kyd. Rework by Jous99.");
         Downed::RenderMenu();
@@ -4403,7 +4403,7 @@ F4SE_PLUGIN_LOAD(const F4SE::LoadInterface* a_f4se)
 {
     const bool logReady = F4MP::CrashLog::KeepPreviousLog(a_f4se->GetSaveFolderName());
     F4SE::Init(a_f4se, { .log = logReady, .trampoline = true, .trampolineSize = 2048 });
-    REX::INFO("Coop Relay 0.30.8 (modified, test)");
+    REX::INFO("Coop Relay 0.30.9 (modified, test)");
     REX::INFO("FathersFallout - Copyright (C) 2026 FatherLamb");
     REX::INFO("F4MP - Copyright (C) 2020 Alin Octavian, Benjamin Kyd. Rework by Jous99. (GPL v3 + NOTICE)");
     REX::INFO("[FathersFallout] plugin loaded (CommonLibF4)");

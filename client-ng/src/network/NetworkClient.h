@@ -259,6 +259,14 @@ struct CoopContainerChangeMsg {
     CoopModEntry mods[kMaxItemMods];
 };
 
+// Optional suffix on type 70 for a pickup that overtook the opening snapshot.
+// Older clients still process the unmodified change prefix. Only the host
+// that actually removed the items may answer with a type 73 snapshot.
+struct CoopContainerPickupMsg {
+    CoopContainerChangeMsg change;
+    uint32_t requestId;
+};
+
 struct CoopWorldRefTakenMsg {
     uint32_t senderId;
     uint32_t refFormId;

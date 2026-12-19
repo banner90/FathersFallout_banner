@@ -1204,13 +1204,15 @@ namespace F4MP::Coop
 
         // ---------- items ----------
 
-        // A full inventory is useful only until the first change since this open. A reliable
-        // response can still describe the instant BEFORE we took an item from the corpse.
+        // An opening reply can describe the instant BEFORE a transfer. Never apply
+        // that reply after a change. Static boxes can request a separate post-debit list.
         struct PendingContainer {
             Clock::time_point sent;
             RE::ObjectRefHandle handle;
-            uint32_t owner, ref, responder, request;
+            uint32_t owner, ref, responder;
+            std::deque<uint32_t> replies;
             std::unordered_map<uint32_t, int32_t> contents;
+            bool afterPickup = false;
         };
         constexpr auto kContainerWait = std::chrono::seconds(5);
         std::unordered_map<uint32_t, PendingContainer> g_pendingSnapshot;
@@ -1231,6 +1233,20 @@ namespace F4MP::Coop
             return Authority::OwnerOf(Authority::SpaceOf(cont), cont->GetPosition());
         }
 
+        bool IsStaticBox(RE::TESObjectREFR* cont, uint32_t owner, uint32_t ref)
+        {
+            if (owner || !ref || ref >= kDynamicFormIdStart || !cont || cont->GetFormID() != ref) return false;
+            auto* base = cont->GetObjectReference();
+            return base && base->GetFormType() == RE::ENUM_FORM_ID::kCONT;
+        }
+
+        uint32_t NextContainerRequest()
+        {
+            static uint32_t next = 0;   // keep counting across saves and reconnects
+            if (++next == 0) ++next;
+            return next;
+        }
+
         void RequestContainer(RE::TESObjectREFR* cont, uint32_t owner, uint32_t ref)
         {
             const auto now = Clock::now();
@@ -1238,15 +1254,21 @@ namespace F4MP::Coop
                 return now - pair.second.sent >= kContainerWait || !pair.second.handle.get();
             });
             const uint32_t local = cont->GetFormID();
+            // Quick loot may activate the same box for every stack. Don't let a
+            // second open bypass an outstanding debit, even if the host paused.
+            if (auto it = g_pendingSnapshot.find(local); it != g_pendingSnapshot.end()) {
+                const auto& p = it->second;
+                if (p.afterPickup && p.owner == owner && p.ref == ref && p.responder == Authority::HostId() &&
+                    p.handle.get().get() == cont) return;
+            }
             const auto responder = ContainerAuthority(cont);
             if (!responder || responder == Authority::MyId()) {
                 g_pendingSnapshot.erase(local);
                 return;
             }
-            // A second activation supersedes an unanswered first open, even on the same reference.
-            static uint32_t next = 0;   // keep counting across saves and reconnects
-            if (++next == 0) ++next;
-            g_pendingSnapshot[local] = { now, cont->GetHandle(), owner, ref, responder, next, CollectContents(cont) };
+            // A second activation supersedes an unanswered opening request.
+            const auto next = NextContainerRequest();
+            g_pendingSnapshot[local] = { now, cont->GetHandle(), owner, ref, responder, {next}, CollectContents(cont) };
             CoopContainerSnapshotReqMsg msg{};
             msg.containerFormId = ref;
             msg.ownerId = owner;
@@ -1256,17 +1278,58 @@ namespace F4MP::Coop
 
         void SendContainerChange(uint32_t local, const CoopContainerChangeMsg& msg)
         {
-            const bool cancelled = g_pendingSnapshot.erase(local) != 0;
+            auto previous = g_pendingSnapshot.extract(local);
             REX::INFO("[Loot] local {:#x} source {}:{:#x} item {:08X} delta {} cancelled snapshot {}",
-                local, msg.ownerId, msg.containerFormId, msg.itemFormId, msg.count, cancelled);
+                local, msg.ownerId, msg.containerFormId, msg.itemFormId, msg.count, !previous.empty());
+            // Quick loot can take from a different local roll before the opening reply.
+            // Bind a fresh request to the removal itself, never to an independent timer:
+            // a host that missed the change must not refill the box from its old list.
+            if (!previous.empty() && msg.count < 0 && !msg.ownerId && local == msg.containerFormId) {
+                auto& p = previous.mapped();
+                auto held = p.handle.get();
+                auto* cont = held.get();
+                const auto now = Clock::now();
+                if (!p.owner && p.ref == local && now - p.sent < kContainerWait &&
+                    p.responder == Authority::HostId() && p.responder != Authority::MyId() &&
+                    IsStaticBox(cont, 0, local) && !cont->IsDeleted() && !cont->IsDisabled() &&
+                    cont->Get3D() && cont->inventoryList && ContainerAuthority(cont) == p.responder) {
+                    // The engine can change several stacks before delivering their
+                    // events. Never treat an unexplained change as a safe baseline.
+                    auto it = p.contents.find(msg.itemFormId);
+                    if (it != p.contents.end() && msg.count >= -it->second) {
+                        it->second += msg.count;
+                        if (!it->second) p.contents.erase(it);
+                        if (p.contents == CollectContents(cont)) {
+                            if (!p.afterPickup) {
+                                p.replies.clear();  // invalidate the pre-transfer snapshot
+                                p.afterPickup = true;
+                                p.sent = now;
+                            }
+                            const auto next = NextContainerRequest();
+                            p.replies.push_back(next);
+                            REX::INFO("[Loot] box {:#x} pickup request {} to host {}", local, next, p.responder);
+                            g_pendingSnapshot.insert(std::move(previous));
+                            Send(MessageType::CoopContainerChange, CoopContainerPickupMsg{ msg, next });
+                            return;
+                        }
+                    }
+                    REX::INFO("[Loot] box {:#x} inventory changed before pickup event, delta only", local);
+                }
+            }
             Send(MessageType::CoopContainerChange, msg);
         }
 
-        void OnContainerChange(const CoopContainerChangeMsg& m)
+        void OnSnapshotRequest(const CoopContainerSnapshotReqMsg& m, uint32_t checkedItem = 0, int32_t left = 0);
+
+        void OnContainerChange(const CoopContainerChangeMsg& m, uint32_t pickupRequest = 0)
         {
             auto* cont = ResolveRef(m.ownerId, m.containerFormId);
             auto* obj = LookupForm<RE::TESBoundObject>(m.itemFormId);
-            if (!cont || !obj || m.count == 0) return;
+            if (!cont || !obj || m.count == 0) {
+                if (pickupRequest)
+                    REX::INFO("[Loot] box {:#x} pickup {} unresolved, no reply", m.containerFormId, pickupRequest);
+                return;
+            }
             g_pendingSnapshot.erase(cont->GetFormID());   // another player changed it while we waited
             if (m.count > 0 && m.numMods > 0) {
                 int32_t added = 0;
@@ -1287,9 +1350,25 @@ namespace F4MP::Coop
                 const int32_t have = static_cast<int32_t>(cont->GetInventoryObjectCount(obj));
                 const int32_t take = std::min(have, -m.count);
                 if (take > 0) RemoveItems(cont, obj, take);
+                if (IsStaticBox(cont, m.ownerId, m.containerFormId) && Authority::MyId() == Authority::HostId()) {
+                    const auto left = static_cast<int32_t>(cont->GetInventoryObjectCount(obj));
+                    const bool confirmed = take == -m.count && left == have - take;
+                    REX::INFO("[Loot] box {:#x} player {} item {:08X} delta {} before {} after {} confirmed {} request {}",
+                        m.containerFormId, m.senderId, m.itemFormId, m.count, have, left, confirmed, pickupRequest);
+                    if (pickupRequest && confirmed)
+                        OnSnapshotRequest({ m.senderId, m.containerFormId, 0, pickupRequest }, m.itemFormId, left);
+                }
             }
             g_stats.containerOps++;
             g_stats.applied++;
+        }
+
+        void ReceiveContainerChange(const CoopInboxItem& item)
+        {
+            if (auto* pickup = As<CoopContainerPickupMsg>(item); pickup && item.payload.size() == sizeof(*pickup))
+                OnContainerChange(pickup->change, pickup->requestId);
+            else if (auto* change = As<CoopContainerChangeMsg>(item))
+                OnContainerChange(*change);
         }
 
         void OnWorldRefTaken(const CoopWorldRefTakenMsg& m)
@@ -1303,7 +1382,7 @@ namespace F4MP::Coop
             g_stats.applied++;
         }
 
-        void OnSnapshotRequest(const CoopContainerSnapshotReqMsg& m)
+        void OnSnapshotRequest(const CoopContainerSnapshotReqMsg& m, uint32_t checkedItem, int32_t left)
         {
             if (!m.senderId || !m.requestId) return;
             auto* cont = ResolveRef(m.ownerId, m.containerFormId);
@@ -1316,7 +1395,12 @@ namespace F4MP::Coop
             out.ownerId = m.ownerId;
             out.requesterId = m.senderId;
             out.requestId = m.requestId;
-            for (auto& [fid, n] : CollectContents(cont)) {
+            const auto contents = CollectContents(cont);
+            if (checkedItem) {
+                const auto it = contents.find(checkedItem);
+                if ((it == contents.end() ? 0 : it->second) != left) return;
+            }
+            for (auto& [fid, n] : contents) {
                 if (out.count >= std::size(out.entries)) return;  // a partial list would delete the rest
                 out.entries[out.count++] = { fid, n };
             }
@@ -1329,11 +1413,19 @@ namespace F4MP::Coop
             auto* cont = ResolveRef(m.ownerId, m.containerFormId);
             if (!cont) return;
             auto it = g_pendingSnapshot.find(cont->GetFormID());
-            if (it == g_pendingSnapshot.end() || it->second.request != m.requestId ||
+            if (it == g_pendingSnapshot.end() || it->second.replies.front() != m.requestId ||
                 it->second.responder != m.senderId || it->second.owner != m.ownerId ||
                 it->second.ref != m.containerFormId) return;
+            // Reliable ordered delivery. A later success must never mask an earlier
+            // failed removal in the same burst. Only apply the last confirmed list.
+            if (it->second.replies.size() > 1) {
+                it->second.replies.pop_front();
+                return;
+            }
             auto pending = std::move(it->second);
             g_pendingSnapshot.erase(it);  // consume before the engine can call back into the container sink
+            if (pending.afterPickup && (m.senderId != Authority::HostId() ||
+                !IsStaticBox(cont, m.ownerId, m.containerFormId))) return;
             if (Clock::now() - pending.sent >= kContainerWait || pending.handle.get().get() != cont ||
                 cont->IsDeleted() || cont->IsDisabled() || !cont->Get3D() || !cont->inventoryList ||
                 !IsLootTarget(cont) || Authority::IOwn(cont) ||
@@ -3180,7 +3272,7 @@ namespace F4MP::Coop
                 if (auto* m = As<CoopNpcDamageMsg>(item); m && g_settings.combat) OnNpcDamage(*m);
                 break;
             case MessageType::CoopContainerChange:
-                if (auto* m = As<CoopContainerChangeMsg>(item); m && g_settings.items) OnContainerChange(*m);
+                if (g_settings.items) ReceiveContainerChange(item);
                 break;
             case MessageType::CoopItemDropped:
                 if (auto* m = As<CoopItemDroppedMsg>(item); m && g_settings.items) OnItemDropped(*m);

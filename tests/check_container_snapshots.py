@@ -15,6 +15,7 @@ def section(text, first, last):
 for field in ("oldContainerFormID", "newContainerFormID"):
     assert f"SendContainerChange(e.{field}, msg)" in coop
 assert "RequestContainer(target, owner, ref)" in coop
+assert "if (g_settings.items) ReceiveContainerChange(item);" in coop
 assert "g_pendingSnapshot.clear()" in section(coop, "void OnGameLoaded()", "void OnDisconnected()")
 assert "g_pendingSnapshot.clear()" in coop[coop.index("void OnDisconnected()"):]
 stale = section(coop, "bool StaleReferenceMessage(", "void Dispatch(CoopInboxItem&")
@@ -29,6 +30,7 @@ cpp = r"""
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -43,9 +45,12 @@ struct Clock {
 """ + section(wire, "struct CoopModEntry {", "struct CoopWorldRefTakenMsg {") + \
     section(wire, "struct CoopContainerSnapshotReqMsg {", "struct CoopQuestStageMsg {") + r"""
 #pragma pack(pop)
+static_assert(sizeof(CoopContainerChangeMsg)==216 && offsetof(CoopContainerPickupMsg,requestId)==216);
+static_assert(sizeof(CoopContainerPickupMsg)==220 && offsetof(CoopContainerPickupMsg,change)==0);
 static_assert(offsetof(CoopContainerSnapshotReqMsg,requestId)==12 && sizeof(CoopContainerSnapshotReqMsg)==16);
 static_assert(offsetof(CoopContainerSnapshotMsg,requesterId)==784 && sizeof(CoopContainerSnapshotMsg)==792);
 constexpr uint32_t corpse = 0x61ad2;
+constexpr uint32_t kDynamicFormIdStart = 0xFF000000;
 enum class MessageType { CoopContainerChange, CoopContainerSnapshotReq, CoopContainerSnapshot };
 namespace RE {
 enum class ENUM_FORM_ID {kCONT, kNPC};
@@ -68,26 +73,36 @@ struct TESObjectREFR {
     Inventory* inventoryList;
     Base base{};
     Actor actor{};
+    bool loaded=true;
     Base* GetObjectReference(){return &base;}
     template<class T> T* As(){return base.kind==ENUM_FORM_ID::kNPC?&actor:nullptr;}
     uint32_t GetFormID() const {return corpse;}
-    bool Get3D() const {return true;}
+    bool Get3D() const {return loaded;}
     bool IsDisabled() const {return false;}
     bool IsDeleted() const {return false;}
     int GetPosition() const {return 0;}
     ObjectRefHandle GetHandle(){return {this};}
-    int32_t& number(){return inventoryList->data.at(0).stackData->count;}
-    int32_t GetInventoryObjectCount(TESBoundObject*){return number();}
+    int32_t& number(size_t i=0){return inventoryList->data.at(i).stackData->count;}
+    int32_t& stack(TESBoundObject* obj){
+        for(auto& slot:inventoryList->data) if(slot.object==obj) return slot.stackData->count;
+        std::abort();
+    }
+    int32_t GetInventoryObjectCount(TESBoundObject* obj){return inventoryList ? stack(obj) : 0;}
 };
 }
-RE::TESBoundObject item{};
+RE::TESBoundObject item{0x366c5},cola{0x4835d},food{0x330fa};
 RE::Inventory a{{{&item,std::make_shared<RE::Stack>()}}}, b{{{&item,std::make_shared<RE::Stack>()}}};
 RE::TESObjectREFR owner{&a},guest{&b},*active=&guest;
 uint32_t source=0;
 RE::TESObjectREFR* ResolveRef(uint32_t o,uint32_t ref){return o==source && ref==corpse?active:nullptr;}
-template <class T> T* LookupForm(uint32_t f){return item.GetFormID()==f ? &item:nullptr;}
+template <class T> T* LookupForm(uint32_t f){
+    for(auto* obj:{&item,&cola,&food}) if(obj->id==f) return obj;
+    return nullptr;
+}
 namespace Authority {
     uint32_t elected=87;
+    uint32_t host=87;
+    uint32_t HostId(){return host;}
     uint32_t MyId(){return active==&owner?87:89;}
     bool IOwn(RE::TESObjectREFR* ref){return ref==&owner;}
     int SpaceOf(RE::TESObjectREFR*){return 1;}
@@ -98,8 +113,9 @@ namespace DynamicActors {
 }
 namespace REX { template<class... A> void INFO(A...){} }
 struct {int containerOps{},applied{};} g_stats;
-void RemoveItems(RE::TESObjectREFR* dest,RE::TESBoundObject*,int n){dest->number()-=n;}
-void AddItems(RE::TESObjectREFR* dest,RE::TESBoundObject*,int n){dest->number()+=n;}
+bool refuseRemoval=false;
+void RemoveItems(RE::TESObjectREFR* dest,RE::TESBoundObject* obj,int n){if(!refuseRemoval)dest->stack(obj)-=n;}
+void AddItems(RE::TESObjectREFR* dest,RE::TESBoundObject* obj,int n){dest->stack(obj)+=n;}
 bool AddModdedItem(RE::TESObjectREFR*,RE::TESBoundObject*,const CoopModEntry*,uint8_t){std::abort();}
 uint8_t ReadMods(int*,CoopModEntry*){return 0;}
 CoopContainerSnapshotReqMsg query{};
@@ -127,23 +143,28 @@ template <class T> T roundTrip(MessageType type, T out) {
     inbox.payload.clear();
     relay.RelayCoop(active==&owner?1:2,type,&out,sizeof(out));
     const auto* result=As<T>(inbox);
-    assert(result && inbox.type==type && result->senderId==Authority::MyId());
+    uint32_t sender=0;
+    assert(result && inbox.type==type);
+    std::memcpy(&sender,inbox.payload.data(),sizeof(sender));
+    assert(sender==Authority::MyId());
     return *result;
 }
 void Send(MessageType t,CoopContainerSnapshotReqMsg out){query=roundTrip(t,out);}
 void Send(MessageType t,CoopContainerSnapshotMsg out){response=roundTrip(t,out);}
 void Send(MessageType t,CoopContainerChangeMsg out){change=roundTrip(t,out);}
+void Send(MessageType t,CoopContainerPickupMsg out){change=roundTrip(t,out).change;}
 """ + section(coop,"std::unordered_map<uint32_t, int32_t> CollectContents(", "void AddItems(") + \
     section(coop,"struct PendingContainer {", "void OnWorldRefTaken(") + \
-    section(coop,"void OnSnapshotRequest(", "// ---------- load-order fingerprint") + r"""
+    section(coop[coop.index("void OnWorldRefTaken("):],"void OnSnapshotRequest(", "// ---------- load-order fingerprint") + r"""
 void request(){
     active=&guest;
+    query={};
     RequestContainer(&guest,source,corpse);
     active=&owner;
     OnSnapshotRequest(query);
     active=&guest;
 }
-void move(int delta){
+void move(int delta, bool expectPickup=false){
     guest.number()+=delta;
     CoopContainerChangeMsg m{};
     m.containerFormId=corpse;
@@ -151,10 +172,18 @@ void move(int delta){
     m.itemFormId=item.id;
     m.count=delta;
     SendContainerChange(corpse,m);
-    assert(!g_pendingSnapshot.contains(corpse));
+    const auto packet=inbox;
+    assert(As<CoopContainerChangeMsg>(packet)->count==delta); // unchanged prefix for 0.30.8
+    assert(bool(As<CoopContainerPickupMsg>(packet))==expectPickup);
+    assert(g_pendingSnapshot.contains(corpse)==expectPickup);
+    // The two processes have independent maps. Receiving a change on the host
+    // must not erase the guest's new request in this single-process fixture.
+    decltype(g_pendingSnapshot) waiting;
+    waiting.swap(g_pendingSnapshot);
     active=&owner;
-    OnContainerChange(change);
+    ReceiveContainerChange(packet);
     active=&guest;
+    waiting.swap(g_pendingSnapshot);
 }
 int main(){
     // Old packets cannot be mistaken for a request/reply with zero-valued new fields.
@@ -211,6 +240,73 @@ int main(){
     request();old=response;request();assert(old.requestId!=response.requestId);
     OnSnapshot(old);assert(guest.number()==1);
     OnSnapshot(response);assert(!guest.number());
+    // Static exploration box. In this fixture the guest rolled one Jet, the host
+    // rolled three. The guest takes one before the opening snapshot arrives.
+    source=0;Authority::elected=Authority::host;
+    for(auto* inventory:{&a,&b}) for(auto* obj:{&cola,&food})
+        inventory->data.push_back({obj,std::make_shared<RE::Stack>()});
+    owner.number()=3;guest.number()=1;guest.number(1)=2;guest.number(2)=1;
+    request();old=response;
+    move(-1,true);
+    assert(old.requestId!=response.requestId && response.requesterId==89);
+    OnSnapshot(old);assert(!guest.number() && g_pendingSnapshot.contains(corpse));
+    OnSnapshot(response);
+    if (guest.number()!=2 || owner.number()!=2) {
+        std::printf("Fast pickup diverged: host=%d guest=%d\n",owner.number(),guest.number());
+        return 1;
+    }
+    assert(CollectContents(&guest)==CollectContents(&owner));
+    assert(!guest.number(1) && !guest.number(2));
+    // An inventory event for the second stack hasn't arrived yet.
+    guest.number(1)=2;request();guest.number(1)=0;
+    move(-1);OnSnapshot(response);assert(guest.number()==1 && !guest.number(1));
+    // The host may also have other unclaimed stacks missing on this peer.
+    owner.number(1)=2;request();move(-1,true);OnSnapshot(response);
+    assert(!guest.number() && guest.number(1)==2);guest.number(1)=owner.number(1)=0;
+    // The second transfer invalidates the first receipt. No resurrected last item.
+    owner.number()=guest.number()=2;
+    request();move(-1,true);auto first=response;
+    request();assert(!query.requestId); // reactivation must not discard the first receipt
+    move(-1,true);assert(first.requestId!=response.requestId && response.count==0);
+    OnSnapshot(first);assert(!guest.number());OnSnapshot(response);
+    assert(!guest.number() && !owner.number() && g_pendingSnapshot.empty());
+    // A successful second debit cannot acknowledge a failed first debit.
+    guest.number()=owner.number()=2;
+    request();refuseRemoval=true;move(-1,true);refuseRemoval=false;
+    move(-1,true);OnSnapshot(response);assert(!guest.number() && owner.number()==1);
+    g_pendingSnapshot.clear();
+    // A delayed pickup receipt cannot undo a deposit or another player's change.
+    owner.number()=guest.number()=1;
+    request();move(-1,true);first=response;move(1);OnSnapshot(first);
+    assert(guest.number()==1 && owner.number()==1);
+    request();move(-1,true);first=response;third.count=1;OnContainerChange(third);
+    OnSnapshot(first);assert(guest.number()==1 && g_pendingSnapshot.empty());
+    // Unresolved, partial and refused removals cannot be acknowledged as successful.
+    owner.number()=1;guest.number()=2;
+    request();response={};move(-2,true);assert(!response.requestId);
+    Clock::t+=5s;
+    owner.number()=guest.number()=1;
+    request();response={};refuseRemoval=true;move(-1,true);refuseRemoval=false;
+    assert(!response.requestId && owner.number()==1 && !guest.number());
+    request();assert(!query.requestId && !response.requestId && !guest.number());
+    Clock::t+=5s;
+    guest.number()=1;request();response={};owner.inventoryList=nullptr;
+    move(-1,true);assert(!response.requestId);owner.inventoryList=&a;
+    Clock::t+=5s;
+    // A changed host, unloaded reference, save or expired request cannot apply the reply.
+    owner.number()=3;guest.number()=1;
+    request();move(-1,true);Authority::host=88;OnSnapshot(response);Authority::host=87;
+    assert(!guest.number());
+    guest.number()=1;request();move(-1,true);guest.loaded=false;OnSnapshot(response);
+    assert(!guest.number());guest.loaded=true;
+    owner.number()=3;guest.number()=1;
+    request();move(-1,true);g_pendingSnapshot.clear();OnSnapshot(response);assert(!guest.number());
+    guest.number()=1;request();Clock::t+=5s;move(-1);OnSnapshot(response);assert(!guest.number());
+    // No automatic corrections for built boxes or if the host is not in control.
+    owner.number()=guest.number()=1;source=87;
+    request();move(-1);OnSnapshot(response);assert(!guest.number());source=0;
+    owner.number()=guest.number()=1;request();Authority::elected=85;
+    move(-1);OnSnapshot(response);assert(!guest.number());Authority::elected=87;
     owner.number()=1;
     // Do not advertise the first 96 items as a complete large container.
     RE::TESBoundObject extras[96];

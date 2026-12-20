@@ -152,6 +152,7 @@ uint32_t ReadEquippedWeaponMods(RE::Actor*,CoopModEntry*,uint8_t&){return 0;}
 CoopInboxItem lastSent;
 template<class T>void Send(MessageType,const T& msg){++sent;lastSent=packet(msg);}
 namespace GraphOverride{void AllowWeaponSwap(RE::Actor*){}}
+namespace Activity{bool usingFrame=false; bool UsingLocalFrame(){return usingFrame;}}
 namespace Appearance{void RequestRespawn(uint32_t){++respawns;}}
 std::unordered_map<uint32_t,RE::NiAVObject*> g_bodyGoreChecked;
 """ + section("std::vector<uint32_t> ModKey(", "// A weapon with its player's mods") + r"""
@@ -350,6 +351,21 @@ int main(){
     RE::local.worn=false;PollLocalEquipment();Clock::t+=6s;
     RE::PowerArmor::in=true;PollLocalEquipment();
     assert(!As<CoopArmoredEquipmentMsg>(lastSent)->preArmorTorso);
+    // Timings sampled from four actual frame interactions. Test the worst
+    // case where ordinary clothing disappears at the start of the animation.
+    for(auto duration : {8344ms,3482ms,8382ms,8381ms,12000ms}){
+        begin();RE::PowerArmor::in=false;RE::local.worn=true;PollLocalEquipment();
+        RE::local.worn=false;PollLocalEquipment();
+        Activity::usingFrame=true;
+        if(duration>=5s){
+            Clock::t+=5s;PollLocalEquipment();
+            Activity::usingFrame=false;
+            Clock::t+=duration-5s;
+        }else Clock::t+=duration;
+        RE::PowerArmor::in=true;PollLocalEquipment();
+        assert(As<CoopArmoredEquipmentMsg>(lastSent)->preArmorTorso==(duration<12s?clothes:0));
+        Activity::usingFrame=false;
+    }
     RE::PowerArmor::in=false;begin();RE::local.inventoryList=false;sent=0;
     PollLocalEquipment();assert(!sent);RE::local.inventoryList=true;
     sent=0;PollLocalEquipment();peerHello();PollLocalEquipment();assert(sent==2);

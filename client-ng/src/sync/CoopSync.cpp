@@ -334,6 +334,7 @@ namespace F4MP::Coop
             uint32_t torso = 0;
             Clock::time_point missingSince{};
             bool inArmor = false;
+            bool usingFrame = false;
         } g_localOutfit;
 
         void RememberLocalOutfit(const std::vector<uint32_t>& equipped, bool inArmor, Clock::time_point now)
@@ -349,9 +350,18 @@ namespace F4MP::Coop
                 // The engine can clear worn flags just before entering a frame.
                 if (last.missingSince == Clock::time_point{}) last.missingSince = now;
             }
-            if (last.missingSince != Clock::time_point{} && now - last.missingSince >= kOutfitPeriod)
-                last.torso = 0;
-            if (inArmor) last.missingSince = {};
+            if (last.missingSince != Clock::time_point{}) {
+                // Inserting a core can take over eight seconds. Activity samples
+                // actual frame furniture at the end of the tick, so latch that
+                // evidence across the last step out of furniture and into PA.
+                last.usingFrame |= Activity::UsingLocalFrame();
+                const auto limit = last.usingFrame ? std::chrono::seconds(12) : kOutfitPeriod;
+                if (now - last.missingSince >= limit) last.torso = 0;
+            }
+            if (inArmor) {
+                last.missingSince = {};
+                last.usingFrame = false;
+            }
             last.inArmor = inArmor;
         }
 

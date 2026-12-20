@@ -141,6 +141,7 @@ int main() {
     player.interactingState = 3;
     Tick();
     assert(g_localFrame.current == frame.id && g_localFrame.occupied == frame.id);
+    assert(UsingLocalFrame());
     assert(g_localFrame.interaction == 3 && !g_localFrame.in && sent.empty());
 
     RE::Actor actor;
@@ -167,6 +168,7 @@ int main() {
     player.in = true;
     Tick();
     assert(sent.size() == 1 && sent[0].inArmor && sent[0].count == 2);
+    assert(!UsingLocalFrame());
     assert(sent[0].pieces[0] == 30 && sent[0].pieces[1] == 40);
     Tick();
     assert(sent.size() == 1);
@@ -197,6 +199,7 @@ int main() {
     OnPowerArmor(m);
     Reset();
     assert(g_reportedArmor.empty() && g_localFrame.current == 0);
+    assert(!UsingLocalFrame());
     Tick();
     assert(sent.size() == 3 && sent.back().inArmor);
     OnPowerArmor(m);

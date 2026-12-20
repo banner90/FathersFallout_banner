@@ -123,7 +123,7 @@ namespace F4MP::Activity
         }
 
         // Sample the player's actual furniture handles while they are valid. Keep
-        // only numbers for diagnostics; never look an old frame up by FormID.
+        // only numbers for diagnostics and entry timing. Never look up an old frame.
         void ObserveLocalFrame(RE::PlayerCharacter* player, bool in)
         {
             auto* proc = player->currentProcess;
@@ -140,6 +140,11 @@ namespace F4MP::Activity
                 now.in, now.occupied, now.current, now.interaction);
             g_localFrame = now;
         }
+    }
+
+    bool UsingLocalFrame()
+    {
+        return !g_localFrame.in && (g_localFrame.occupied || g_localFrame.current);
     }
 
     bool IsPowerArmorFrame(RE::TESObjectREFR* ref)

@@ -282,6 +282,16 @@ struct CoopEquipmentMsg {
     CoopModEntry weaponMods[kMaxItemMods];
 };
 
+// Optional type 60 extension while wearing power armor. A late joiner has no
+// earlier ordinary outfit to remember. Keep the legacy equipped list intact.
+struct CoopArmoredEquipmentMsg {
+    static constexpr uint32_t kTag = 0x01484150;  // PAH v1
+    CoopEquipmentMsg equipment;
+    uint32_t tag;
+    uint32_t preArmorTorso;  // display only, zero when no ordinary torso was observed
+};
+static_assert(sizeof(CoopArmoredEquipmentMsg) == sizeof(CoopEquipmentMsg) + 8);
+
 // A drop is named by who dropped it and the FormID of the item on THEIR ground.
 struct CoopItemDroppedMsg {
     uint32_t senderId;
@@ -295,6 +305,10 @@ struct CoopItemDroppedMsg {
     CoopModEntry mods[kMaxItemMods];
 };
 
+// One former padding byte in type 110. A frame item in the list alone cannot
+// tell us whether the actor actually entered it. Older clients send zero.
+enum class CompanionPA : uint8_t { unknown = 0, onFoot = 1, inFrame = 2 };
+
 // The owner's NPC as it is dressed and armed in the owner's game: spawned enemies roll their leveled gear
 // on every machine (a raider with a pipe pistol here swung a bat there), and story NPCs carry what each
 // save gave them.
@@ -303,11 +317,13 @@ struct CoopNpcEquipmentMsg {
     uint32_t npcFormId;      // the owner's FormID (runtime actors: mapped by sync/DynamicActors)
     uint8_t  count;
     uint8_t  numWeaponMods;
-    uint8_t  _pad[2];
+    CompanionPA companionPA;
+    uint8_t  _pad;
     uint32_t forms[24];      // worn armor and the equipped weapon (base FormIDs)
     uint32_t weaponFormId;   // the equipped weapon (0 = none)
     CoopModEntry weaponMods[kMaxItemMods];
 };
+static_assert(sizeof(CoopNpcEquipmentMsg) == 304);
 
 struct CoopExplosionMsg {
     uint32_t senderId;

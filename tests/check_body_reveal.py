@@ -3,6 +3,7 @@ from pathlib import Path
 from msvc_check import run_check
 
 source = (Path(__file__).resolve().parents[1] / "client-ng/src/sync/CoopSync.cpp").read_text(encoding="utf-8")
+wire = (Path(__file__).resolve().parents[1] / "client-ng/src/network/NetworkClient.h").read_text(encoding="utf-8")
 
 
 def section(a, b):
@@ -58,6 +59,7 @@ struct BGSObjectInstance {TESBoundObject* obj; BGSObjectInstance(TESBoundObject*
 struct NiAVObject {bool hidden=false;void SetAppCulled(bool c){hidden=c;}} root;
 struct Actor {
     bool loaded=true,worn=false;
+    bool inventoryList=true;
     int count=0,attempts=0,failures=0,heldCount=0,suitCount=0,ringCount=0;
     bool suitWorn=false,ringWorn=false;
     uint32_t GetFormID(){return id;}
@@ -72,6 +74,10 @@ struct Actor {
     int GetInventoryObjectCount(TESBoundObject* obj){return countOf(obj);}
 } body, local;
 struct PlayerCharacter {static Actor* GetSingleton(){return &local;}};
+namespace PowerArmor {
+    bool in=false;
+    bool PlayerInPowerArmor(){return in;}
+}
 struct ActorEquipManager {
     static ActorEquipManager* GetSingleton(){static ActorEquipManager m;return &m;}
     bool EquipObject(Actor* a, BGSObjectInstance& inst,int,int,void*,bool,bool,bool,bool,bool){
@@ -85,16 +91,37 @@ struct ActorEquipManager {
 };
 }
 enum class MessageType {CoopEquipment};
-constexpr unsigned kMaxItemMods=4;
-struct CoopModEntry {uint32_t modFormId{}; unsigned index{};};
-struct CoopEquipmentMsg {
-    uint32_t senderId=player;
-    uint8_t count{},numWeaponMods{};
-    uint32_t forms[24]{},weaponFormId{};
-    CoopModEntry weaponMods[kMaxItemMods]{};
+#pragma pack(push, 1)
+""" + wire[wire.index("struct CoopModEntry {"):wire.index("struct CoopContainerChangeMsg {")] + \
+    wire[wire.index("struct CoopEquipmentMsg {"):wire.index("struct CoopItemDroppedMsg {")] + r"""
+#pragma pack(pop)
+static_assert(sizeof(CoopEquipmentMsg)==300 && sizeof(CoopArmoredEquipmentMsg)==308);
+struct CoopInboxItem {
+    Clock::time_point receivedAt;
+    std::vector<uint8_t> payload;
+    MessageType type=MessageType::CoopEquipment;
 };
-struct Inbox {Clock::time_point receivedAt; CoopEquipmentMsg packet;};
-template<class T>const T* As(const Inbox& i){return &i.packet;}
+namespace LoadOrder {
+    bool known=true;
+    bool Known(uint32_t){return known;}
+    uint32_t ToLocal(uint32_t sender, uint32_t f){
+        assert(sender==player);
+        return f==400?clothes:f==401?0:f;
+    }
+}
+template<class T>
+""" + section("const T* As(const CoopInboxItem&", "template <class T>") + r"""
+template<class T>
+""" + section("T* Mut(CoopInboxItem&", "case MessageType::CoopDynamicActor:") + \
+    section("case MessageType::CoopEquipment:\n                if (auto* m = Mut<", "case MessageType::CoopNpcEquipment:") + r"""
+    }
+}
+template<class T>CoopInboxItem packet(const T& msg){
+    auto bytes=reinterpret_cast<const uint8_t*>(&msg);
+    CoopInboxItem result{Clock::now(), {bytes,bytes+sizeof(msg)}};
+    Mut<CoopEquipmentMsg>(result)->senderId=player;
+    return result;
+}
 template<class T>T* LookupForm(uint32_t f){
     if constexpr(std::is_same_v<T,RE::Actor>) return f==id?&RE::body:nullptr;
     else return f==clothes?&RE::item:f==frame?&RE::pa:f==hand?&RE::held:
@@ -122,7 +149,8 @@ void RemoveItems(RE::Actor* a,RE::TESBoundObject* obj,int n){
 }
 bool IsPowerArmorItem(RE::TESForm* obj){return obj==&RE::pa;}
 uint32_t ReadEquippedWeaponMods(RE::Actor*,CoopModEntry*,uint8_t&){return 0;}
-void Send(MessageType,CoopEquipmentMsg&){++sent;}
+CoopInboxItem lastSent;
+template<class T>void Send(MessageType,const T& msg){++sent;lastSent=packet(msg);}
 namespace GraphOverride{void AllowWeaponSwap(RE::Actor*){}}
 namespace Appearance{void RequestRespawn(uint32_t){++respawns;}}
 std::unordered_map<uint32_t,RE::NiAVObject*> g_bodyGoreChecked;
@@ -139,12 +167,22 @@ void peerHello(){
     struct {bool isReply=false;uint32_t senderId=player;} m;
 """ + section("if (!m.isReply && m.senderId != Authority::MyId())", "Authority::SetRemoteRadius") + r"""
 }
-void outfit(std::initializer_list<uint32_t> forms,Clock::duration lag=0ms) {
-    Inbox item{Clock::now()-lag,{}};
-    for(auto f:forms)item.packet.forms[item.packet.count++]=f;
+void dispatch(const CoopInboxItem& item) {
     switch(MessageType::CoopEquipment){
 """ + section("case MessageType::CoopEquipment:\n                if (auto* m = As<", "case MessageType::CoopPlayerDamage:") + r"""
     }
+}
+void outfit(std::initializer_list<uint32_t> forms,Clock::duration lag=0ms) {
+    CoopEquipmentMsg msg{};
+    for(auto f:forms)msg.forms[msg.count++]=f;
+    auto item=packet(msg);
+    item.receivedAt-=lag;
+    dispatch(item);
+}
+CoopInboxItem armored(uint32_t torso,std::initializer_list<uint32_t> forms={hand}){
+    CoopArmoredEquipmentMsg msg{{},CoopArmoredEquipmentMsg::kTag,torso};
+    for(auto f:forms)msg.equipment.forms[msg.equipment.count++]=f;
+    return packet(msg);
 }
 void receive(bool empty=false,Clock::duration lag=0ms) {
     if(empty)outfit({},lag);else outfit({clothes},lag);
@@ -252,12 +290,74 @@ int main(){
     g_settings.equipment=true;begin();receive();apply();
     ResetBodyEquipment();assert(g_bodyVis.empty() && g_wantEquip.empty() && g_equipVerify.empty());
     assert(g_outfitHints.empty() && !g_outfitSession);
+    // Wearer and observer have separate sessions. The observer joins after the
+    // frame has hidden every ordinary item, even before the type 113 heartbeat.
+    RE::local.worn=true; PollLocalEquipment();
+    assert(lastSent.payload.size()==300 && g_localOutfit.torso==clothes);
+    RE::local.worn=false; PollLocalEquipment(); // short gap in the entry animation
+    assert(!As<CoopArmoredEquipmentMsg>(lastSent));
+    Clock::t+=2s; RE::PowerArmor::in=true; PollLocalEquipment();
+    assert(As<CoopArmoredEquipmentMsg>(lastSent)->preArmorTorso==clothes);
+    assert(!As<CoopEquipmentMsg>(lastSent)->count); // hint is never inventory
+    sent=0; peerHello();PollLocalEquipment();assert(sent==1);
+    Clock::t+=1500ms;PollLocalEquipment();assert(sent==2);
+    Clock::t+=5s;PollLocalEquipment();assert(sent==3);
+    const auto late=lastSent;
+    assert(As<CoopArmoredEquipmentMsg>(late)->preArmorTorso==clothes);
+    RE::PowerArmor::in=false;PollLocalEquipment();
+    assert(sent==4 && lastSent.payload.size()==300);
+    begin();dispatch(late);apply();
+    assert(!root.hidden && body.worn && body.count==1 && !body.suitCount);
+    assert(std::string(g_wantMods.at(player).displaySource)=="sender" && !g_outfitHints.at(player).torso);
+    ObservePlayerArmor(player,true,Clock::now());dispatch(late);apply();
+    assert(body.count==1 && body.attempts==1);
+    dispatch(lastSent);Clock::t+=1s;apply();assert(!body.worn && !body.suitWorn);
+    // An explicit sender hint beats a cached torso; actual worn clothes win
+    // over both. Keep a real 111 suit distinguishable from the generic fallback.
+    begin();outfit({vaultSuit});dispatch(armored(clothes,{frame,hand}));apply();
+    assert(body.worn && !body.suitWorn && body.heldCount==1);
+    begin();dispatch(armored(clothes,{vaultSuit,frame}));apply();
+    assert(body.suitWorn && !body.worn && !g_wantMods.at(player).displayTorso);
+    begin();dispatch(armored(vaultSuit));apply();
+    assert(body.suitWorn && std::string(g_wantMods.at(player).displaySource)=="sender");
+    begin();RE::item.bipedModelData.bipedObjectSlots|=1u<<21;
+    dispatch(armored(clothes,{accessory}));apply();
+    assert(body.suitWorn && body.ringWorn && !body.worn);
+    RE::item.bipedModelData.bipedObjectSlots=8;
+    // Prefix-only, invalid, truncated, stale and untranslated data must never
+    // be taken for legitimate, wearable body clothing.
+    for(auto invalid:{frame,hand,accessory,0u,kDynamicFormIdStart,999u}){
+        begin();dispatch(armored(invalid));apply();
+        assert(body.suitWorn && !body.worn && std::string(g_wantMods.at(player).displaySource)=="vault-111");
+    }
+    begin();auto bad=armored(clothes);Mut<CoopArmoredEquipmentMsg>(bad)->tag=123;
+    dispatch(bad);apply();assert(!body.worn && !body.suitWorn);
+    begin();bad=armored(clothes);bad.payload.pop_back();
+    dispatch(bad);apply();assert(!body.worn && !body.suitWorn);
+    begin();bad=armored(clothes);bad.receivedAt-=7s;
+    dispatch(bad);assert(!g_wantMods.contains(player));
+    begin();auto mapped=armored(400);TranslateInbound(mapped,player);
+    dispatch(mapped);apply();assert(body.worn && !body.suitWorn);
+    begin();auto missing=armored(401);TranslateInbound(missing,player);
+    dispatch(missing);apply();assert(!body.worn && body.suitWorn);
+    begin();LoadOrder::known=false;dispatch(armored(0x01000064));
+    assert(!g_wantMods.at(player).preArmorTorso);LoadOrder::known=true;
+    // An unknown cold start must not borrow the outfit of a previous save.
+    begin();RE::PowerArmor::in=true;PollLocalEquipment();
+    assert(!As<CoopArmoredEquipmentMsg>(lastSent)->preArmorTorso);
+    outfit({clothes});dispatch(lastSent);apply();assert(body.suitWorn && !body.worn);
+    begin();RE::PowerArmor::in=false;RE::local.worn=true;PollLocalEquipment();
+    RE::local.worn=false;PollLocalEquipment();Clock::t+=6s;
+    RE::PowerArmor::in=true;PollLocalEquipment();
+    assert(!As<CoopArmoredEquipmentMsg>(lastSent)->preArmorTorso);
+    RE::PowerArmor::in=false;begin();RE::local.inventoryList=false;sent=0;
+    PollLocalEquipment();assert(!sent);RE::local.inventoryList=true;
     sent=0;PollLocalEquipment();peerHello();PollLocalEquipment();assert(sent==2);
     peerHello();Clock::t+=1499ms;PollLocalEquipment();assert(sent==2);
     Clock::t+=1ms; PollLocalEquipment();assert(sent==3);
     Clock::t+=1500ms;PollLocalEquipment();assert(sent==3);
     Clock::t+=3500ms;PollLocalEquipment();assert(sent==4);
-    std::puts("Body reveal passed: first 3D, delayed/empty/absent snapshots, clothing retry, PA fallback, reuse, reset, hello replay");
+    std::puts("Body reveal passed: first 3D, clothing retry, PA hint relay, late join, legacy, load order, reset, hello replay");
 }
 """
 run_check(cpp, "body-reveal-")

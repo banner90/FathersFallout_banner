@@ -3,7 +3,7 @@ includes("lib/commonlibf4")
 
 set_project("Coop Relay")
 set_license("GPL-3.0")
-set_version("0.30.9")
+set_version("0.30.10")
 set_languages("c++23")
 set_warnings("allextra")
 

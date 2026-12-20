@@ -281,7 +281,9 @@ namespace F4MP::Coop
             CoopModEntry mods[kMaxItemMods]{};
             bool explicitlyEmpty = false;
             bool hasPowerArmor = false;
+            uint32_t preArmorTorso = 0; // optional display hint on this snapshot only
             uint32_t displayTorso = 0;   // local substitution, never a part of the sender's inventory
+            const char* displaySource = nullptr;
             Clock::time_point receivedAt{};
         };
         constexpr auto kOutfitPeriod = std::chrono::seconds(5);
@@ -319,10 +321,38 @@ namespace F4MP::Coop
         std::unordered_map<uint32_t, int> g_periodicFixes;          // body FormID -> fixes found by the 10 s check
 
         constexpr uint32_t kVault111Suit = 0x0001EED7;
+        constexpr uint32_t kBodySlot = 1u << (33 - 30);
         uint32_t ClothingSlots(uint32_t id)
         {
             auto* armor = LookupForm<RE::TESObjectARMO>(id);
             return armor && !IsPowerArmorItem(armor) ? armor->bipedModelData.bipedObjectSlots : 0;
+        }
+
+        // Only the wearer can tell a late joiner what was actually equipped
+        // before the frame hid the ordinary outfit. Never guess from spare gear.
+        struct LocalOutfit {
+            uint32_t torso = 0;
+            Clock::time_point missingSince{};
+            bool inArmor = false;
+        } g_localOutfit;
+
+        void RememberLocalOutfit(const std::vector<uint32_t>& equipped, bool inArmor, Clock::time_point now)
+        {
+            auto& last = g_localOutfit;
+            if (!inArmor) {
+                for (auto id : equipped) {
+                    if (id < kDynamicFormIdStart && (ClothingSlots(id) & kBodySlot)) {
+                        last = { id, {}, false };
+                        return;
+                    }
+                }
+                // The engine can clear worn flags just before entering a frame.
+                if (last.missingSince == Clock::time_point{}) last.missingSince = now;
+            }
+            if (last.missingSince != Clock::time_point{} && now - last.missingSince >= kOutfitPeriod)
+                last.torso = 0;
+            if (inArmor) last.missingSince = {};
+            last.inArmor = inArmor;
         }
 
         // A peer in power armor may report only the frame, a weapon and accessories.
@@ -332,25 +362,27 @@ namespace F4MP::Coop
         {
             if (wm.displayTorso) std::erase(forms, wm.displayTorso);
             wm.displayTorso = 0;
+            wm.displaySource = nullptr;
             auto& hint = g_outfitHints[pid];
             if (wm.explicitlyEmpty) { hint.torso = 0; return; }
-            constexpr uint32_t bodySlot = 1u << (33 - 30);
             uint32_t occupied = 0;
             for (auto id : forms) {
                 const auto slots = ClothingSlots(id);
-                if (slots & bodySlot) {
+                if (slots & kBodySlot) {
                     if (id < kDynamicFormIdStart) hint.torso = id;
                     return;
                 }
                 occupied |= slots;
             }
             if (!wm.hasPowerArmor && Clock::now() >= hint.armorUntil) return;
-            // Prefer the last genuine torso, unless it conflicts with a current piece.
-            // The local vanilla suit also has to resolve as non-PA body clothing.
-            for (auto id : {hint.torso, kVault111Suit}) {
+            // Validate the hint in our load order. Never cache a substitution
+            // as real equipment, even when the original outfit was a 111 suit.
+            for (auto id : {wm.preArmorTorso, hint.torso, kVault111Suit}) {
+                if (!id || id >= kDynamicFormIdStart) continue;
                 const auto slots = ClothingSlots(id);
-                if (!(slots & bodySlot) || (slots & occupied)) continue;
+                if (!(slots & kBodySlot) || (slots & occupied)) continue;
                 wm.displayTorso = id;
+                wm.displaySource = id == wm.preArmorTorso ? "sender" : id == hint.torso ? "cached" : "vault-111";
                 forms.insert(std::lower_bound(forms.begin(), forms.end(), id), id);
                 break;
             }
@@ -396,15 +428,18 @@ namespace F4MP::Coop
         void PollLocalEquipment()
         {
             auto* pl = RE::PlayerCharacter::GetSingleton();
-            if (!pl) return;
+            if (!pl || !pl->inventoryList) return;
             auto equipped = CollectEquipped(pl);
             CoopEquipmentMsg msg{};
             msg.weaponFormId = ReadEquippedWeaponMods(pl, msg.weaponMods, msg.numWeaponMods);
             auto mods = ModKey(msg.weaponFormId, msg.weaponMods, msg.numWeaponMods);
             const auto now = Clock::now();
+            const bool inArmor = RE::PowerArmor::PlayerInPowerArmor();
+            const bool changedArmor = inArmor != g_localOutfit.inArmor;
             // An initial hello also gets one retry, coalesced across simultaneous arrivals.
             const bool retry = g_joinOutfitRetry != Clock::time_point{} && now >= g_joinOutfitRetry;
-            if (!retry && equipped == g_lastSentEquip && mods == g_lastSentMods && now - g_lastEquipSend < kOutfitPeriod) return;
+            if (!retry && !changedArmor && equipped == g_lastSentEquip && mods == g_lastSentMods && now - g_lastEquipSend < kOutfitPeriod) return;
+            RememberLocalOutfit(equipped, inArmor, now);
             if (retry) g_joinOutfitRetry = {};
             if (mods != g_lastSentMods)
                 REX::INFO("[Coop] our weapon {:08X}: {} mod(s) sent", msg.weaponFormId, msg.numWeaponMods);
@@ -414,7 +449,13 @@ namespace F4MP::Coop
 
             msg.count = static_cast<uint8_t>(std::min<size_t>(equipped.size(), std::size(msg.forms)));
             for (uint8_t i = 0; i < msg.count; ++i) msg.forms[i] = equipped[i];
-            Send(MessageType::CoopEquipment, msg);
+            if (inArmor) {
+                if (changedArmor || retry)
+                    REX::INFO("[Body] PA clothing hint sending torso {:08X} (0 = unknown)", g_localOutfit.torso);
+                Send(MessageType::CoopEquipment, CoopArmoredEquipmentMsg{ msg, CoopArmoredEquipmentMsg::kTag, g_localOutfit.torso });
+            } else {
+                Send(MessageType::CoopEquipment, msg);
+            }
         }
 
         // A weapon with its player's mods (pipe pistol, not the base pipe gun's SMG). Same route as
@@ -633,7 +674,7 @@ namespace F4MP::Coop
                 g_stats.applied++;
                 if (wm.displayTorso)
                     REX::INFO("[Body] PA outfit player {} actor {:#x} torso {:08X} source {}", pid, bodyId,
-                        wm.displayTorso, wm.displayTorso == kVault111Suit ? "vault-111" : "cached");
+                        wm.displayTorso, wm.displaySource);
                 REX::INFO("[Coop] body {:#x} (player {}) equipment applied: {} items", bodyId, pid, w.size());
                 auto list = [](const std::vector<uint32_t>& v) {
                     std::string out;
@@ -873,6 +914,7 @@ namespace F4MP::Coop
             uint8_t numMods = 0;
             CoopModEntry mods[kMaxItemMods]{};
             Clock::time_point receivedAt{};  // only for a remote snapshot, never on the wire
+            CompanionPA companionPA = CompanionPA::unknown;
         };
 
         bool IsWeapon(const RE::TESForm* f) { return f && f->GetFormType() == RE::ENUM_FORM_ID::kWEAP; }
@@ -920,9 +962,40 @@ namespace F4MP::Coop
             return w;
         }
 
+        Worn ReadOwnedNpcWorn(RE::Actor* a)
+        {
+            Worn w = ReadWorn(a);
+            if (!a || !DynamicActors::IsOurCompanion(a)) return w;
+            w.companionPA = RE::PowerArmor::ActorInPowerArmor(*a) ? CompanionPA::inFrame : CompanionPA::onFoot;
+            if (w.companionPA != CompanionPA::inFrame) return w;
+
+            // A frame can hide the actual pieces from the biped. Keep its visible
+            // PA items and supplement them only from equipped stacks. Never send
+            // partial underclothes as an outfit, even to peers ignoring the PA flag.
+            std::erase_if(w.forms, [&](uint32_t id) {
+                return id != w.weapon && (!id || id >= kDynamicFormIdStart || !IsPowerArmorItem(LookupForm<RE::TESBoundObject>(id)));
+            });
+            if (auto* inv = a->inventoryList) {
+                for (auto& item : inv->data) {
+                    auto* obj = item.object;
+                    if (!obj || !obj->GetFormID() || obj->GetFormID() >= kDynamicFormIdStart || !IsPowerArmorItem(obj)) continue;
+                    for (auto* st = item.stackData.get(); st; st = st->nextStack.get()) {
+                        if (st->count > 0 && st->IsEquipped()) {
+                            w.forms.push_back(obj->GetFormID());
+                            break;
+                        }
+                    }
+                }
+                std::sort(w.forms.begin(), w.forms.end());
+                w.forms.erase(std::unique(w.forms.begin(), w.forms.end()), w.forms.end());
+            }
+            return w;
+        }
+
         std::vector<uint32_t> WornKey(const Worn& w)
         {
             auto k = ModKey(w.weapon, w.mods, w.numMods);
+            k.push_back(static_cast<uint32_t>(w.companionPA));
             k.insert(k.end(), w.forms.begin(), w.forms.end());
             return k;
         }
@@ -932,6 +1005,7 @@ namespace F4MP::Coop
         std::unordered_map<uint64_t, Worn> g_npcWornWant;                       // mirror: (owner, owner FormID) -> latest
         struct OutfitCheck {
             std::vector<uint32_t> weaponKey;
+            CompanionPA companionPA = CompanionPA::unknown;
             std::vector<uint32_t> requestedArmor;  // latest list, even while the frame prevents dressing
             std::vector<uint32_t> attemptedArmor;  // last actionable list, independent of weapon changes
             Clock::time_point due{};
@@ -988,6 +1062,22 @@ namespace F4MP::Coop
             return list.empty() ? " none" : list;
         }
 
+        std::string DescribeCompanionPA(const Worn& w)
+        {
+            constexpr uint32_t kIsPowerArmorFrame = 0x0015503F;
+            unsigned frames = 0, otherPA = 0;
+            for (uint32_t id : w.forms) {
+                if (id == w.weapon) continue;
+                auto* armo = LookupForm<RE::TESObjectARMO>(id);
+                if (!armo) continue;
+                if (static_cast<RE::BGSKeywordForm*>(armo)->HasKeywordID(kIsPowerArmorFrame)) ++frames;
+                else if (IsPowerArmorItem(armo)) ++otherPA;
+            }
+            const char* state = w.companionPA == CompanionPA::inFrame ? "in-frame" :
+                w.companionPA == CompanionPA::onFoot ? "on-foot" : "unknown";
+            return std::format("{} frames={} otherPA={}", state, frames, otherPA);
+        }
+
         // Owner side, once a second: every NPC our game runs, sent when it changes and every 10 s (late
         // joiners, freshly spawned copies).
         void SendNpcEquipment()
@@ -1014,18 +1104,19 @@ namespace F4MP::Coop
             int sent = 0;
             for (auto* a : mine) {
                 if (sent >= 16) break;
-                const Worn w = ReadWorn(a);
+                const Worn w = ReadOwnedNpcWorn(a);
                 auto key = WornKey(w);
                 auto& last = g_npcWornSent[a->GetFormID()];
                 const bool unchanged = last.handle.get().get() == a && last.key == key;
                 if (unchanged && now - last.at < std::chrono::seconds(10)) continue;
                 if (!unchanged)
                     REX::INFO("[NpcGear] our NPC {:#x}: weapon {:08X} ({} mods), {} items sent", a->GetFormID(), w.weapon, w.numMods, w.forms.size());
-                if (!unchanged && DynamicActors::IsOurCompanion(a))
-                    REX::INFO("[NpcGear] companion {:#x} worn armor:{}", a->GetFormID(), ArmorList(w));
+                if (!unchanged && w.companionPA != CompanionPA::unknown)
+                    REX::INFO("[NpcGear] companion {:#x} worn armor:{} sourcePA {}", a->GetFormID(), ArmorList(w), DescribeCompanionPA(w));
                 last = { std::move(key), now, a->GetHandle() };
                 CoopNpcEquipmentMsg msg{};
                 msg.npcFormId = a->GetFormID();
+                msg.companionPA = w.companionPA;
                 msg.count = static_cast<uint8_t>(std::min<size_t>(w.forms.size(), std::size(msg.forms)));
                 for (uint8_t i = 0; i < msg.count; ++i) msg.forms[i] = w.forms[i];
                 msg.weaponFormId = w.weapon;
@@ -1040,6 +1131,8 @@ namespace F4MP::Coop
         {
             Worn w;
             w.receivedAt = receivedAt;
+            if (m.companionPA == CompanionPA::inFrame || m.companionPA == CompanionPA::onFoot)
+                w.companionPA = m.companionPA;
             const uint8_t n = std::min<uint8_t>(m.count, static_cast<uint8_t>(std::size(m.forms)));
             w.forms.assign(m.forms, m.forms + n);
             std::sort(w.forms.begin(), w.forms.end());
@@ -1059,6 +1152,7 @@ namespace F4MP::Coop
 
         ArmorChanges CompareNpcArmor(const Worn& want, const Worn& cur)
         {
+            if (want.companionPA == CompanionPA::inFrame) return { {}, {}, true };
             ArmorChanges changes;
             bool hasArmor = false;
             for (uint32_t f : want.forms) {
@@ -1147,20 +1241,23 @@ namespace F4MP::Coop
                 std::erase(armor, want.weapon);
                 auto& check = g_npcWornApplied[local];
                 const bool newWeapon = check.weaponKey != weaponKey;
-                const bool newArmor = check.requestedArmor != armor;
+                const bool newArmor = check.requestedArmor != armor || check.companionPA != want.companionPA;
                 const bool verifyArmor = newArmor || now >= check.due;
                 if (!newWeapon && !verifyArmor) continue;
                 ++done;
                 const Worn cur = ReadWorn(a);
                 int off = 0, on = 0;
                 if (verifyArmor) {
-                    if (newArmor) check.requestedArmor = std::move(armor);
+                    if (newArmor) {
+                        check.requestedArmor = std::move(armor);
+                        check.companionPA = want.companionPA;
+                    }
                     const auto delta = CompareNpcArmor(want, cur);
                     const bool inFrame = RE::PowerArmor::ActorInPowerArmor(*a);
                     const bool protect = inFrame || delta.protectedOutfit || check.requestedArmor.empty();
                     if (newArmor && (protect || DynamicActors::IsCompanionKey(owner, fid)))
-                        REX::INFO("[NpcGear] mirror {:#x} wanted armor:{} worn:{} preserve outfit {}",
-                            local, ArmorList(want), ArmorList(cur), protect);
+                        REX::INFO("[NpcGear] mirror {:#x} wanted armor:{} worn:{} preserve outfit {} owner {}:{:#x} sourcePA {} localPA {}",
+                            local, ArmorList(want), ArmorList(cur), protect, owner, fid, DescribeCompanionPA(want), inFrame);
                     check.due = now + (inFrame ? std::chrono::milliseconds(1500) : std::chrono::seconds(10));
                     if (!protect) ApplyNpcArmor(a, mgr, check, delta, want, cur, now, off, on);
                 }
@@ -2931,6 +3028,8 @@ namespace F4MP::Coop
                     forms(m->forms, m->count, std::size(m->forms));
                     tr(m->weaponFormId);
                     mods(m->weaponMods, m->numWeaponMods);
+                    if (auto* pa = Mut<CoopArmoredEquipmentMsg>(item); pa && pa->tag == CoopArmoredEquipmentMsg::kTag)
+                        tr(pa->preArmorTorso);
                 }
                 break;
             case MessageType::CoopNpcEquipment:
@@ -3215,7 +3314,14 @@ namespace F4MP::Coop
                     if (Clock::now() - item.receivedAt > kOutfitPeriod + kOutfitGrace) break;
                     auto& want = g_wantEquip[m->senderId];
                     auto& wm = g_wantMods[m->senderId];
-                    wm.explicitlyEmpty = !m->count && !m->weaponFormId && !m->numWeaponMods;
+                    const auto* pa = As<CoopArmoredEquipmentMsg>(item);
+                    const bool inFrame = pa && pa->tag == CoopArmoredEquipmentMsg::kTag;
+                    wm.preArmorTorso = inFrame ? pa->preArmorTorso : 0;
+                    if (wm.preArmorTorso >= 0x01000000 && !LoadOrder::Known(m->senderId)) wm.preArmorTorso = 0;
+                    // A fresh armored save may replace an earlier one without a disconnect.
+                    // Never fill a new sender's unknown outfit from that older save.
+                    if (inFrame && !wm.preArmorTorso) g_outfitHints[m->senderId].torso = 0;
+                    wm.explicitlyEmpty = !inFrame && !m->count && !m->weaponFormId && !m->numWeaponMods;
                     wm.receivedAt = item.receivedAt;
                     const auto oldForms = want;
                     const auto oldKey = ModKey(wm.weapon, wm.mods, wm.count);
@@ -3224,7 +3330,7 @@ namespace F4MP::Coop
                     wm.displayTorso = 0;
                     wm.hasPowerArmor = std::erase_if(want, [](uint32_t f) {
                         return IsPowerArmorItem(LookupForm<RE::TESForm>(f));
-                    }) != 0;
+                    }) != 0 || inFrame;
                     ResolvePlayerOutfit(m->senderId, want, wm);
                     wm.weapon = m->weaponFormId;
                     wm.count = std::min<uint8_t>(m->numWeaponMods, static_cast<uint8_t>(kMaxItemMods));
@@ -3538,6 +3644,7 @@ namespace F4MP::Coop
     static void ResetBodyEquipment()
     {
         g_outfitSession = 0;
+        g_localOutfit = {};
         g_outfitHints.clear();
         g_joinOutfitRetry = {};
         g_lastEquipSend = {};

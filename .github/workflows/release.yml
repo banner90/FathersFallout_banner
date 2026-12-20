@@ -99,8 +99,8 @@ jobs:
             $dest = if ($file.EndsWith('.dll')) { '../dist/client' } else { '../dist/symbols' }
             Copy-Item -LiteralPath $match[0].FullName -Destination $dest
           }
-      - name: Verify and package the 0.30.9 test client
-        if: github.ref == 'refs/heads/release/coop-relay-test-0.30.9'
+      - name: Verify and package the 0.30.10 test client
+        if: github.ref == 'refs/heads/release/coop-relay-test-0.30.10'
         shell: pwsh
         run: |
           $dll = 'dist/client/F4MPClient.dll'
@@ -110,10 +110,10 @@ jobs:
               [BitConverter]::ToUInt16($data, $pe + 4) -ne 0x8664 -or
               !([BitConverter]::ToUInt16($data, $pe + 22) -band 0x2000)) { throw 'Expected x64 DLL' }
           $strings = [Text.Encoding]::ASCII.GetString($data)
-          foreach ($mark in 'F4SEPlugin_Load','F4SEPlugin_Version','Coop Relay 0.30.9 (modified, test)','blocked removal burst','local power armor activation',
+          foreach ($mark in 'F4SEPlugin_Load','F4SEPlugin_Version','Coop Relay 0.30.10 (modified, test)','blocked removal burst','local power armor activation',
               'pickup request','before {} after {} confirmed',
               '[Explosions] dropped','[Travel] cancelled trip','[Network] connection closed:',
-              '[Body] PA outfit','armor still differs after retries','[AimHook] extra spine pose disabled') {
+              '[Body] PA outfit','PA clothing hint','armor still differs after retries','[AimHook] extra spine pose disabled') {
             if (!$strings.Contains($mark)) { throw "Missing $mark" }
           }
           $hash = (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -123,14 +123,14 @@ jobs:
           $credits = (Get-Content -Raw -LiteralPath NOTICE) -split "CREDITS\r?\n-+\r?\n", 2
           if ($credits.Count -ne 2) { throw 'Missing credits' }
           @"
-          Coop Relay 0.30.9 (modified, test) | Windows x64
+          Coop Relay 0.30.10 (modified, test) | Windows x64
           Unofficial test client by banner90 for Update 30
 
           请使用问题发生前的独立测试存档。旧档丢失的建筑和已删除的机架不会自动恢复。
           退出游戏和启动器。备份原 DLL、.fos 及同名 .f4se，保留原有依赖和 INI。
           所有测试玩家把 F4MPClient.dll 同时替换到启动器的 mod 目录和游戏的 Data\F4SE\Plugins 目录。
-          如配置了 PluginsDir，请以自定义目录为准。进入游戏按 F1 确认 0.30.9。
-          无需先装 0.30.8。独立服务器沿用 0.30.1。回退时恢复两份 DLL 和配对存档。
+          如配置了 PluginsDir，请以自定义目录为准。进入游戏按 F1 确认 0.30.10。
+          无需先装 0.30.9。独立服务器沿用 0.30.1。回退时恢复两份 DLL 和配对存档。
 
           同一局请使用同一个测试包。普通箱子的战利品由全队共享。
           让客机先快速取走一件物品，再由双方依次重开同一个固定箱子，对比剩余物品和 [Loot] 日志。
@@ -141,7 +141,8 @@ jobs:
           传送到房主后核对实际落点和抵达提示。进出室内后检查血量，以及场景稳定后连续发生的爆炸是否同步。过期、位置未确认或相距过远的爆炸会被跳过。
           断线后传送请求应取消。网络恢复后可用 F1 的 Play together 重新加入。
           请保留出问题时的 Coop Relay.log，记录时间和房主。重启一次后查看 Coop Relay-previous.log。
-          请让队友穿动力装甲后再靠近，检查镜像能否显示之前的普通衣服或 111 号避难所服，脱甲后应恢复真实穿着。
+          让队友先穿一件容易辨认的常服，进入动力装甲后再靠近。若有可用记录，你应能看到队友穿甲前的常服。没有记录时可能显示 111 号避难所服。
+          队友脱甲后，检查衣着是否恢复正常。本版仍不显示完整动力装甲，也不会在你这边生成可交互的机架。
           只给随从换衣，再离开同步范围至少 15 秒并返回。对比双方 [Dynamic] 和 [NpcGear] 记录，观察是否出现重复或缺衣。
           随从穿动力装甲时镜像保留现有衣着。旧档内无法确认来源的副本仍可能存在，本版不会自动清除。
           默认使用原生动画，队友上身俯仰可能不够准确。工坊连续拆除超过 8 件仍可能被整批忽略。
@@ -156,7 +157,7 @@ jobs:
           "F4MPClient.dll SHA-256 $hash" >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ github.ref == 'refs/heads/release/coop-relay-test-0.30.9' && 'CoopRelay-0.30.9-test-client-win64' || 'client' }}
+          name: ${{ github.ref == 'refs/heads/release/coop-relay-test-0.30.10' && 'CoopRelay-0.30.10-test-client-win64' || 'client' }}
           path: dist/client
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
@@ -177,7 +178,8 @@ jobs:
       github.ref != 'refs/heads/release/coop-relay-test-0.30.6' &&
       github.ref != 'refs/heads/release/coop-relay-test-0.30.7' &&
       github.ref != 'refs/heads/release/coop-relay-test-0.30.8' &&
-      github.ref != 'refs/heads/release/coop-relay-test-0.30.9'
+      github.ref != 'refs/heads/release/coop-relay-test-0.30.9' &&
+      github.ref != 'refs/heads/release/coop-relay-test-0.30.10'
     runs-on: windows-2022
     timeout-minutes: 65
     steps:

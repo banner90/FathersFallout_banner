@@ -21,14 +21,18 @@ assert "if (StaleReferenceMessage(item.type, item.receivedAt)) return;" in secti
 network = (Path(__file__).resolve().parents[1] / "client-ng/src/network/NetworkClient.h").read_text(encoding="utf-8")
 enum_start = network.index("enum class MessageType :")
 message_type = network[enum_start:network.index("};", enum_start) + 2]
+wire = network[network.index("struct CoopModEntry {"):network.index("struct CoopContainerChangeMsg {")]
+wire += network[network.index("enum class CompanionPA :"):network.index("struct CoopExplosionMsg {")]
 
 cpp = r"""
 #include <algorithm>
 #include <cassert>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <format>
+#include <memory>
 #include <string>
 #include <type_traits>
 #include <unordered_set>
@@ -51,7 +55,20 @@ struct TESBoundObject {
     uint32_t id{};
     uint32_t GetFormID() const {return id;}
     ENUM_FORM_ID GetFormType() const {return id==201?ENUM_FORM_ID::kWEAP:ENUM_FORM_ID::kARMO;}
+    bool HasKeywordID(uint32_t kw) const {return kw==0x0015503f && id==150;}
     template<class T> T* As(){return nullptr;}
+};
+using TESObjectARMO=TESBoundObject;
+using BGSKeywordForm=TESBoundObject;
+struct Stack {
+    int count=1;
+    bool equipped=false;
+    std::shared_ptr<Stack> nextStack;
+    bool IsEquipped() const {return equipped;}
+};
+struct Inventory {
+    struct Entry { TESBoundObject* object; std::shared_ptr<Stack> stackData; };
+    std::vector<Entry> data;
 };
 struct BGSObjectInstance {TESBoundObject* obj; TBO_InstanceData* data;};
 struct ObjectRefHandle {
@@ -68,6 +85,9 @@ struct Actor {
     bool dead=false,disabled=false,deleted=false,loaded=true,mine=false,inFrame=false;
     std::vector<uint32_t> worn{101};
     std::unordered_set<uint32_t> inventory{101};
+    bool companion=true;
+    uint32_t weapon=0;
+    Inventory* inventoryList=nullptr;
     unsigned rebuilds=0,additions=0;
     bool IsDead(bool) const {return dead;}
     bool IsDeleted() const {return deleted;}
@@ -105,38 +125,44 @@ namespace Authority {bool IOwn(RE::Actor* a){return a->mine;}}
 namespace DynamicActors {
     RE::Actor* ResolveNpc(uint32_t,uint32_t){return current;}
     bool IsCompanionKey(uint32_t,uint32_t){return true;}
-    bool IsOurCompanion(RE::Actor*){return true;}
+    bool IsOurCompanion(RE::Actor* a){return a->companion;}
 }
-bool IsPowerArmorItem(RE::TESBoundObject* obj){return obj && obj->id==150;}
+constexpr uint32_t kDynamicFormIdStart=0xff000000;
+bool IsPowerArmorItem(RE::TESBoundObject* obj){return obj && ((obj->id>=150 && obj->id<=154) || obj->id>=kDynamicFormIdStart);}
 void AddItems(RE::Actor* a,RE::TESBoundObject* obj,int){++a->additions;a->inventory.insert(obj->id);}
 void AddItems(RE::Actor*,RE::TESAmmo*,int){assert(false);}
 void RemoveItems(RE::Actor*,RE::TESBoundObject*,int){assert(false);}
-constexpr unsigned kMaxItemMods=4;
-struct CoopModEntry {uint32_t modFormId{}; unsigned index{};};
-struct CoopNpcEquipmentMsg {
-    uint32_t senderId=5,npcFormId=71;
-    uint8_t count=1,numWeaponMods{};
-    uint32_t forms[24]{101},weaponFormId{};
-    CoopModEntry weaponMods[kMaxItemMods]{};
-};
+#pragma pack(push,1)
+""" + wire + r"""
+#pragma pack(pop)
+static_assert(offsetof(CoopNpcEquipmentMsg,companionPA)==10 && offsetof(CoopNpcEquipmentMsg,forms)==12);
+static_assert(offsetof(CoopNpcEquipmentMsg,weaponFormId)==108 && offsetof(CoopNpcEquipmentMsg,weaponMods)==112);
+static_assert(CoopNpcEquipmentMsg{}.companionPA==CompanionPA::unknown);
+CoopNpcEquipmentMsg baseline(){
+    CoopNpcEquipmentMsg msg{};
+    msg.senderId=5;msg.npcFormId=71;msg.count=1;msg.forms[0]=101;
+    return msg;
+}
 """ + section("struct NpcOwner {", "// Keeps bodies alive") + section("struct Worn\n", "bool IsWeapon(") + \
     section("std::vector<uint32_t> ModKey(", "std::vector<uint32_t> g_lastSentEquip") + r"""
 struct WantMods {uint32_t weapon; uint8_t count; CoopModEntry mods[kMaxItemMods];};
 void GiveModdedWeapon(RE::Actor*,RE::TESBoundObject*,const WantMods&){assert(false);}
 RE::TBO_InstanceData* StackInstance(RE::Actor*,RE::TESBoundObject*,uint32_t&){return nullptr;}
 static int reads=0;
-Worn ReadWorn(RE::Actor* a){++reads;return {a->worn};}
-""" + section("std::vector<uint32_t> WornKey(", "// Owner side, once a second") + \
+Worn ReadWorn(RE::Actor* a){++reads;return {a->worn,a->weapon};}
+""" + section("Worn ReadOwnedNpcWorn(", "// Owner side, once a second") + \
     section("void OnNpcEquipment(", "// ---------- items ----------") + \
     section("bool TakeNpcRedraw(", "void ApplyNpcHealth(") + message_type + \
     section("bool StaleReferenceMessage(", "void Dispatch(CoopInboxItem& item)") + r"""
 void receive(const CoopNpcEquipmentMsg& msg,Clock::time_point at){
     if (!StaleReferenceMessage(MessageType::CoopNpcEquipment,at)) OnNpcEquipment(msg,at);
 }
+CoopNpcEquipmentMsg sentPacket{};
 bool send(RE::Actor* a){
     auto now=Clock::now();
     do {
-""" + section("const Worn w = ReadWorn(a);", "CoopNpcEquipmentMsg msg{};") + r"""
+""" + section("const Worn w = ReadOwnedNpcWorn(a);", "Send(MessageType::CoopNpcEquipment, msg);") + r"""
+        sentPacket=msg;
         return true;
     } while(false);
     return false;
@@ -151,7 +177,7 @@ void testClothing(){
     using M=RE::ActorEquipManager;
     RE::Actor a{0xff0024ef,8};
     current=&a;
-    CoopNpcEquipmentMsg packet{};
+    auto packet=baseline();
     auto tick=[&](auto dt){
         Clock::t+=dt;
         TrackNpcOwner(&a,5,71);
@@ -219,6 +245,73 @@ void testClothing(){
     assert(!tick(2s));
 }
 
+void testCompanionPA(){
+    using M=RE::ActorEquipManager;
+    ResetReferenceCaches();
+    g_npcOwners.clear();
+    M::equips=M::weapons=M::removals=0;
+    RE::Actor owner{71,14}, mirror{0xff001092,15};
+    current=&mirror;
+    auto update=[&](CoopNpcEquipmentMsg msg){
+        msg.senderId=5;
+        TrackNpcOwner(&mirror,5,71);
+        receive(msg,Clock::now());
+        assert(apply()==1);
+        return g_npcWornWant.at(NpcEquipmentKey(5,71));
+    };
+    // The very same frame ARMO can be present before and after entry.
+    owner.worn={150};
+    assert(send(&owner) && sentPacket.companionPA==CompanionPA::onFoot && !send(&owner));
+    assert(DescribeCompanionPA(update(sentPacket))=="on-foot frames=1 otherPA=0");
+    owner.inFrame=true;
+    assert(send(&owner) && sentPacket.companionPA==CompanionPA::inFrame && !send(&owner));
+    assert(DescribeCompanionPA(update(sentPacket))=="in-frame frames=1 otherPA=0");
+
+    // No ordinary undersuit or loose, depleted, local-only or duplicate PA items.
+    auto equipped=std::make_shared<RE::Stack>(1,true);
+    auto carried=std::make_shared<RE::Stack>(1,false);
+    RE::TESBoundObject runtime{kDynamicFormIdStart+1};
+    RE::Inventory inv;
+    inv.data={{LookupForm<RE::TESBoundObject>(150),equipped},
+              {LookupForm<RE::TESBoundObject>(151),std::make_shared<RE::Stack>(1,false,equipped)},
+              {LookupForm<RE::TESBoundObject>(152),carried},
+              {LookupForm<RE::TESBoundObject>(153),std::make_shared<RE::Stack>(0,true)},
+              {LookupForm<RE::TESBoundObject>(154),nullptr},
+              {LookupForm<RE::TESBoundObject>(102),equipped},
+              {&runtime,equipped},{nullptr,nullptr}};
+    owner.inventoryList=&inv;
+    owner.worn={102,150,201};
+    owner.weapon=201;
+    assert(send(&owner) && sentPacket.weaponFormId==201 && sentPacket.count==3);
+    auto want=update(sentPacket);
+    assert((want.forms==std::vector<uint32_t>{150,151,201}));
+    assert(DescribeCompanionPA(want)=="in-frame frames=1 otherPA=1");
+    assert(M::weapons==1 && mirror.additions==1 && mirror.inventory.contains(201));
+    owner.worn={102};
+    owner.weapon=0;
+    owner.inventoryList=nullptr;
+    assert(send(&owner) && sentPacket.count==0);
+    assert(DescribeCompanionPA(update(sentPacket))=="in-frame frames=0 otherPA=0");
+
+    // Even a mixed-version or partial list containing only a normal outfit cannot
+    // replace the mirror's clothes in PA. Once on foot it becomes actionable.
+    auto packet=baseline();
+    packet.forms[0]=102;
+    packet.companionPA=CompanionPA::inFrame;
+    update(packet);
+    assert(M::equips==0 && M::removals==0 && mirror.additions==1 && mirror.worn==std::vector<uint32_t>{101});
+    packet.companionPA=CompanionPA::onFoot;
+    update(packet);
+    assert(M::equips==1 && mirror.inventory.contains(102) && M::removals==0);
+    packet.forms[0]=150;
+    packet.companionPA=static_cast<CompanionPA>(255);
+    assert(update(packet).companionPA==CompanionPA::unknown && M::equips==1 && M::removals==0);
+    owner.companion=false;
+    owner.inventoryList=&inv;
+    assert(send(&owner) && sentPacket.companionPA==CompanionPA::unknown && sentPacket.count==1 && sentPacket.forms[0]==102);
+    ReleaseNpcMirror(mirror.local);
+}
+
 void testArmorAndWeaponChanges(){
     using M=RE::ActorEquipManager;
     ResetReferenceCaches();
@@ -226,7 +319,7 @@ void testArmorAndWeaponChanges(){
     M::equips=M::weapons=M::removals=0;
     RE::Actor a{0xff0024ee,9};
     current=&a;
-    CoopNpcEquipmentMsg packet{};
+    auto packet=baseline();
     auto update=[&](auto dt){
         Clock::t+=dt;
         TrackNpcOwner(&a,5,71);
@@ -282,7 +375,7 @@ int main(){
     constexpr uint32_t id=0xff001970;
     RE::Actor original{id,1}, replacement{id,2};
     current=&original;
-    CoopNpcEquipmentMsg packet{};
+    auto packet=baseline();
     auto before=Clock::now();
     receive(packet,before);
     TrackNpcOwner(current,5,71);
@@ -361,6 +454,8 @@ int main(){
     assert(apply()==1 && !apply());
     testClothing();
     testArmorAndWeaponChanges();
+    testCompanionPA();
+    std::puts("Companion PA passed: legacy layout, frame vs occupancy, equipped stacks and local clothes");
     std::puts("NPC armor passed: deferred first application, trades and weapon-only changes");
     std::puts("NPC clothing verification, bounded retries and PA preservation passed");
     std::puts("NPC gear passed: source handoff, release, reused IDs, resend, redraw, reset and queued snapshots");

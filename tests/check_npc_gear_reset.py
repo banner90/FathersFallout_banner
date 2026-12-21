@@ -440,6 +440,7 @@ int main(){
     g_npcOwners.clear();
     assert(g_npcWornSent.empty() && g_npcWornWant.empty() && g_npcWornApplied.empty() && g_npcRedrawAt.empty());
     for(auto type : {MessageType::CoopBuildRemoved,MessageType::CoopWorldSnapshot,MessageType::CoopWireRemoved,
+                     MessageType::CoopQuestStage,MessageType::CoopQuestSnapshotReq,
                      MessageType::CoopRefsHidden,MessageType::CoopFurniture,MessageType::CoopEquipment,
                      MessageType::CoopPowerArmor,MessageType::CoopWorkerAssigned,MessageType::CoopNpcEquipment}){
         assert(StaleReferenceMessage(type,queued));

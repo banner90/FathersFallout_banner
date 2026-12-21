@@ -6,6 +6,8 @@ from msvc_check import run_check
 source = (Path(__file__).resolve().parents[1] / "client-ng/src/main.cpp").read_text(encoding="utf-8")
 start = source.index('    // ---- "Go to host":')
 travel = source[start:source.index("    // ---- Co-op characters:", start)]
+start = source.index("    bool QuestTravelPending()\n")
+travel += source[start:source.index("    bool Explosions::Transitioning()", start)]
 assert "TickHostTravel(travelSession, remotes);" in source[source.index("    static void BodiesSync()\n"):]
 assert "MaybeTravelOnJoin();" not in source and "AddTask(" not in travel
 assert 'if (ImGuiMCP::Button("Teleport to host")) GoToHost();' in source
@@ -52,12 +54,16 @@ bool dropBeforeTravel = false;
 size_t dropAfter = 0, arrivals = 0;
 std::vector<std::string> commands;
 bool IsHost() { return hosting; }
-bool SettledFor(int) { return settled; }
+int settleSeconds = 0;
+bool SettledFor(int seconds) { settleSeconds = seconds; return settled; }
+std::mutex g_fastTravelLock;
+struct { bool active = false; } g_travel;
 void Notify(std::string) {}
 namespace Wars { bool Mode() { return wars; } }
 namespace Authority {
     uint32_t HostId() { return host; }
     uint32_t LocalSpace() { return localSpace; }
+    uint32_t LocalSpaceAtomic() { return localSpace; }
 }
 namespace Downed { bool IsDown() { return downed; } }
 namespace REX { void INFO(auto&&...) {} void WARN(auto&&...) {} }
@@ -124,6 +130,35 @@ void start() {
     player.pos = {18929, 1389, 776};
 }
 int main() {
+    // Host and guests both wait after a load and while fast travel releases bodies.
+    for (bool asHost : {false, true}) {
+        setup(); hosting = asHost;
+        settled = false; assert(QuestTravelPending() && settleSeconds == 5);
+        settled = true; assert(!QuestTravelPending());
+        g_travel.active = true; assert(QuestTravelPending());
+        g_travel.active = false; assert(!QuestTravelPending());
+    }
+    // Check the window between a ready auto-trip and the next body tick.
+    setup(); g_travelOnJoin = true; assert(QuestTravelPending());
+    hosting = true; assert(!QuestTravelPending()); hosting = false;
+    wars = true; assert(!QuestTravelPending()); wars = false;
+    g_inIntro = true; assert(!QuestTravelPending()); g_inIntro = false;
+    downed = true; assert(!QuestTravelPending()); downed = false;
+    host = 0; assert(!QuestTravelPending()); host = 67;
+    localSpace = 0; assert(!QuestTravelPending()); localSpace = 60;
+    net.peers[67].cellId = 0; assert(!QuestTravelPending());
+    net.peers.clear(); assert(!QuestTravelPending());
+    net.peers[67] = {12, 18929, 1389, 776, 0};
+    assert(QuestTravelPending()); tick(); assert(QuestTravelPending());
+    tick(); assert(QuestTravelPending());
+    FakeClock::t += 2s; localSpace = 12; player.pos = {18929,1389,776};
+    tick(); assert(QuestTravelPending()); tick(); assert(!QuestTravelPending());
+    // Do not inherit a stale manual trip on disconnect or reconnect, even before a body tick.
+    setup(); assert(GoToHost() && QuestTravelPending());
+    net.session = 0; assert(!QuestTravelPending());
+    net.session = ++nextSession; assert(!QuestTravelPending());
+    setup(); g_travelOnJoin = true; net.session = 0; assert(!QuestTravelPending());
+
     // A long load stalls main-thread updates for 112.3 s.
     start(); FakeClock::t += 92971ms; net.session = 0;
     FakeClock::t += 19335ms; tick();

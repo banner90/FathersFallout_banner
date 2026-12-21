@@ -14,6 +14,7 @@ namespace RE { class Actor; }
 namespace F4MP
 {
     bool IsHost();
+    bool QuestTravelPending();  // main thread, before applying remote quest progress
     std::vector<std::pair<uint32_t, uint32_t>> GetBodies();  // (playerId, body FormID)
     uint32_t GetPlayerIdForBody(uint32_t formId);           // 0 if not a body
 }

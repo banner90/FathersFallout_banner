@@ -137,6 +137,14 @@ void accept(uint32_t id, uint32_t flags, int bytes = sizeof(ConnectionAcceptedMs
     net.PumpMessages();
     CHECK(!transport.pending && msg.released);
 }
+void stagePacket(HSteamNetConnection connection) {
+    struct Packet { MessageHeader header; CoopQuestStageMsg payload; };
+    Packet packet{{MessageType::CoopQuestStage, uint32_t(sizeof(Packet)), 1}, {42,123,50,0,0}};
+    SteamNetworkingMessage_t msg{connection, &packet, int(sizeof(Packet))};
+    transport.pending = &msg;
+    net.PumpMessages();
+    CHECK(!transport.pending && msg.released);
+}
 void offline(bool connecting) {
     CHECK(!net.IsConnected() && net.ActiveSession() == 0 && net.GetPlayerId() == 0);
     CHECK(net.IsConnecting() == connecting);
@@ -166,6 +174,9 @@ int main() {
     CHECK(net.ActiveSession() == a && net.GetPlayerId() == 68 && !net.ServerMadeMeHost());
 
     // A delayed close or handshake from the manually closed connection cannot touch its replacement.
+    stagePacket(first);
+    CHECK(net.DrainCoopInbox().size()==1);
+    stagePacket(first);
     reopen();
     const auto second = transport.handle;
     notify(first, dropped);
@@ -173,12 +184,15 @@ int main() {
     accept(68, kAcceptDedicated | kAcceptYouHost);
     const auto b = net.ActiveSession();
     CHECK(b > a && net.GetPlayerId() == 68 && net.ServerMadeMeHost());
+    CHECK(net.DrainCoopInbox().empty());
     notify(first, connected);
     notify(first, closed);
     CHECK(net.ActiveSession() == b && net.GetLastError().empty());
     CHECK(transport.sent.size() == 1 && transport.closed.size() == 1 && transport.closed.back() == first);
 
+    stagePacket(second);
     notify(second, dropped);
+    CHECK(net.DrainCoopInbox().empty());
     offline(false);
     CHECK(!net.LastCloseWasAttempt() && net.GetLastError() == "Connection dropped");
     CHECK(transport.closed.back() == second);
@@ -218,6 +232,13 @@ int main() {
     CHECK(!net.IsSteam() && net.GetLastError().empty());
     accept(68, kAcceptDedicated);
     CHECK(net.ActiveSession() > d && net.GetPlayerId() == 68);
+    // The transport picked the old packet before a rapid rejoin, even with the same player ID.
+    const auto e = net.ActiveSession();
+    transport.onReceive = [] { reopen(); accept(68, kAcceptDedicated); };
+    stagePacket(transport.handle);
+    CHECK(net.ActiveSession() > e && net.DrainCoopInbox().empty());
+    stagePacket(transport.handle);
+    CHECK(net.DrainCoopInbox().size()==1);
     net.Shutdown();
     offline(false);
     std::puts("PASS NetworkClient: acceptance, duplicates, reconnect, stale packets and IP/Steam callbacks");

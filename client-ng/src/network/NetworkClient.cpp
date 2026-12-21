@@ -146,6 +146,9 @@ void NetworkClient::Disconnect() {
         m_connection = k_HSteamNetConnection_Invalid;
     }
     m_playerId = 0;
+    // The main thread can miss a short offline interval. Do not carry a queued
+    // host announcement or quest stage into the next connection.
+    DrainCoopInbox();
     {
         std::lock_guard<std::mutex> rlock(m_remoteMutex);
         m_remotePlayers.clear();   // forget remote players, or ghosts stay
@@ -225,6 +228,7 @@ void NetworkClient::OnConnStatusChanged(SteamNetConnectionStatusChangedCallback_
                 m_connection = k_HSteamNetConnection_Invalid;
             }
             m_playerId = 0;
+            DrainCoopInbox();
             {
                 std::lock_guard<std::mutex> rlock(m_remoteMutex);
                 m_remotePlayers.clear();   // forget remote players when the connection closes
@@ -391,7 +395,9 @@ void NetworkClient::PumpMessages() {
                 CoopInboxItem item{ header->type, {}, std::chrono::steady_clock::now() };
                 item.payload.assign(static_cast<const uint8_t*>(payload), static_cast<const uint8_t*>(payload) + payloadSize);
                 std::lock_guard<std::mutex> lock(m_coopMutex);
-                m_coopInbox.push_back(std::move(item));
+                // Disconnect may have run after Receive returned this batch.
+                if (msg->m_conn == m_connection && ActiveSession())
+                    m_coopInbox.push_back(std::move(item));
             }
         }
         msg->Release();

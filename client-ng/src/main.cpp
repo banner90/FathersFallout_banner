@@ -3897,6 +3897,34 @@ namespace F4MP
         }
     }
 
+    bool QuestTravelPending()
+    {
+        // Everyone, including the host, can be returning from a load or waiting
+        // for the game to release bodies before a queued fast travel.
+        if (!SettledFor(5)) return true;
+        {
+            std::lock_guard lock(g_fastTravelLock);
+            if (g_travel.active) return true;
+        }
+
+        auto& net = Network::NetworkClient::GetInstance();
+        const auto session = net.ActiveSession();
+        if (!session || IsHost() || Wars::Mode() || g_inIntro) return false;
+        {
+            std::lock_guard lock(g_travelLock);
+            if (g_requestedTrip.session == session) return true;
+        }
+
+        // The quest tick can run just before TickHostTravel. Only wait for an
+        // actionable join trip, never for a missing host or a visible body.
+        if (!g_travelOnJoin || g_autoTravelSession == session || Downed::IsDown()) return false;
+        const auto host = Authority::HostId();
+        if (!host || !Authority::LocalSpaceAtomic()) return false;
+        const auto peers = net.GetRemotePlayers();
+        const auto it = peers.find(host);
+        return it != peers.end() && it->second.cellId != 0;
+    }
+
     bool Explosions::Transitioning()
     {
         auto* ui = RE::UI::GetSingleton();
@@ -4091,7 +4119,7 @@ namespace F4MP
     static void __stdcall RenderMenu()
     {
         auto& net = Network::NetworkClient::GetInstance();
-        ImGuiMCP::TextDisabled("Coop Relay 0.30.11 (modified, test)");
+        ImGuiMCP::TextDisabled("Coop Relay 0.30.11 (modified, test) [R2]");
         ImGuiMCP::TextDisabled("FathersFallout - Copyright (C) 2026 FatherLamb");
         ImGuiMCP::TextDisabled("F4MP - Copyright (C) 2020 Alin Octavian, Benjamin Kyd. Rework by Jous99.");
         Downed::RenderMenu();
@@ -4403,7 +4431,7 @@ F4SE_PLUGIN_LOAD(const F4SE::LoadInterface* a_f4se)
 {
     const bool logReady = F4MP::CrashLog::KeepPreviousLog(a_f4se->GetSaveFolderName());
     F4SE::Init(a_f4se, { .log = logReady, .trampoline = true, .trampolineSize = 2048 });
-    REX::INFO("Coop Relay 0.30.11 (modified, test)");
+    REX::INFO("Coop Relay 0.30.11 (modified, test) [R2]");
     REX::INFO("FathersFallout - Copyright (C) 2026 FatherLamb");
     REX::INFO("F4MP - Copyright (C) 2020 Alin Octavian, Benjamin Kyd. Rework by Jous99. (GPL v3 + NOTICE)");
     REX::INFO("[FathersFallout] plugin loaded (CommonLibF4)");

@@ -237,6 +237,7 @@ struct Check {unsigned quest;uint16_t stage;Clock::time_point at;};
 std::vector<Check> g_pendingQuestCheck;
 std::unordered_map<unsigned,uint16_t> g_questStages;
 bool g_questBaseline=false,g_snapshotRequested=false;
+''' + block(coop,'struct QuestContext {') + r''' g_questRun;
 bool IsTrackedQuest(RE::TESQuest*){return true;}
 bool hostFlag=true;
 bool IsHost(){return hostFlag;}
@@ -250,7 +251,7 @@ struct CoopQuestSnapshotReqMsg{};
 void Send(MessageType,CoopQuestSnapshotReqMsg){}
 int sent=0,forwarded=0;
 bool SendQuestStage(unsigned,uint16_t stage,bool,bool){if(!stage)++sent;else ++forwarded;return true;}
-''' + block(coop,'bool IsLocalCompanionStage(')+block(coop,'void PollQuests()')+block(coop[coop.rindex('bool ApplyQuestStage('):],'bool ApplyQuestStage(')+r'''
+''' + block(coop,'bool IsLocalCompanionStage(')+block(coop,'bool IsLocalTransitionStage(')+block(coop,'bool IsLocalQuestStage(')+block(coop,'void PollQuests()')+block(coop[coop.rindex('bool ApplyQuestStage('):],'bool ApplyQuestStage(')+r'''
 bool receive(uint16_t current,uint16_t incoming){
     hostFlag=false;
     RE::TESQuest q{42,current};

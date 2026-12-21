@@ -52,7 +52,7 @@ jobs:
           persist-credentials: false
       - name: Check handoff, player bodies and quest polling
         run: python -B tests/check_npc_ai.py
-      - name: Keep follower actions and RobCo Battlezone progression local
+      - name: Check quest replay across travel, perk messages and scripted transitions
         run: python -B tests/check_companion_quests.py
       - name: Distinguish grounded drops from scripted inventory removals
         run: python -B tests/check_drop_validation.py
@@ -101,7 +101,7 @@ jobs:
             $dest = if ($file.EndsWith('.dll')) { '../dist/client' } else { '../dist/symbols' }
             Copy-Item -LiteralPath $match[0].FullName -Destination $dest
           }
-      - name: Verify and package the 0.30.11 test client
+      - name: Verify and package the 0.30.11 R2 test client
         if: github.ref == 'refs/heads/release/coop-relay-test-0.30.11'
         shell: pwsh
         run: |
@@ -112,9 +112,10 @@ jobs:
               [BitConverter]::ToUInt16($data, $pe + 4) -ne 0x8664 -or
               !([BitConverter]::ToUInt16($data, $pe + 22) -band 0x2000)) { throw 'Expected x64 DLL' }
           $strings = [Text.Encoding]::ASCII.GetString($data)
-          foreach ($mark in 'F4SEPlugin_Load','F4SEPlugin_Version','Coop Relay 0.30.11 (modified, test)','blocked removal burst','local power armor activation',
+          foreach ($mark in 'F4SEPlugin_Load','F4SEPlugin_Version','Coop Relay 0.30.11 (modified, test) [R2]','blocked removal burst','local power armor activation',
               'pickup request','before {} after {} confirmed',
               'DLC04GZBattlezone','DLC04GZMainQuest','[Coop] skipped unconfirmed drop',
+              'DLC03MQ06_WindFarmHandling','[QuestSync] paused','[QuestSync] resumed','[QuestSync] waiting for perk message',
               '[Explosions] dropped','[Travel] cancelled trip','[Network] connection closed:',
               '[Body] PA outfit','PA clothing hint','armor still differs after retries','[AimHook] extra spine pose disabled') {
             if (!$strings.Contains($mark)) { throw "Missing $mark" }
@@ -126,17 +127,18 @@ jobs:
           $credits = (Get-Content -Raw -LiteralPath NOTICE) -split "CREDITS\r?\n-+\r?\n", 2
           if ($credits.Count -ne 2) { throw 'Missing credits' }
           @"
-          Coop Relay 0.30.11 (modified, test) | Windows x64
+          Coop Relay 0.30.11 (modified, test) [R2] | Windows x64
           Unofficial test client by banner90 for Update 30
 
           请使用问题发生前的独立测试存档。旧档丢失的建筑和已删除的机架不会自动恢复。
           退出游戏和启动器。备份原 DLL、.fos 及同名 .f4se，保留原有依赖和 INI。
           所有测试玩家把 F4MPClient.dll 同时替换到启动器的 mod 目录和游戏的 Data\F4SE\Plugins 目录。
-          如配置了 PluginsDir，请以自定义目录为准。进入游戏按 F1 确认 0.30.11。
+          如配置了 PluginsDir，请以自定义目录为准。进入游戏按 F1 确认 0.30.11 后带有 [R2]。
           无需先装旧版客户端补丁。独立服务器沿用 0.30.1。回退时恢复两份 DLL 和配对存档。
 
           同一局请使用同一个测试包。普通箱子的战利品由全队共享。
-          核子世界的银河区主任务和罗伯可战斗区任务需各自推进。其他任务可继续同步。
+          核子世界的银河区主任务和罗伯可战斗区任务需各自推进。远港和本篇中部分强制转场阶段不再远程重放，后续阶段仍可能推进。
+          首次跟随房主时，等传送和读图结束。若出现能力奖励弹窗，等 10 秒再确认，观察画面能否恢复，核对 [QuestSync] 暂停和恢复记录。
           用独立存档开启 Quests 和加入时追赶进度，在黑根堡重连并观察追赶完成后能否正常游玩。
           任务移除物品时检查房主脚下是否出现副本。再手动丢一件普通物品，确认队友能捡到且原物消失。
           让客机先快速取走一件物品，再由双方依次重开同一个固定箱子，对比剩余物品和 [Loot] 日志。
@@ -163,7 +165,7 @@ jobs:
           "F4MPClient.dll SHA-256 $hash" >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ github.ref == 'refs/heads/release/coop-relay-test-0.30.11' && 'CoopRelay-0.30.11-test-client-win64' || 'client' }}
+          name: ${{ github.ref == 'refs/heads/release/coop-relay-test-0.30.11' && 'CoopRelay-0.30.11-test-client-win64-r2' || 'client' }}
           path: dist/client
           if-no-files-found: error
       - uses: actions/upload-artifact@v4

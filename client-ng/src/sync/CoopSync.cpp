@@ -1644,6 +1644,8 @@ namespace F4MP::Coop
             }
         }
 
+        void RefreshQuestContext();
+
         void OnHello(const CoopHelloMsg& m)
         {
             const auto& fp = MyFingerprint();
@@ -1659,7 +1661,10 @@ namespace F4MP::Coop
                 }
             }
             Authority::SetRemoteRadius(m.senderId, m.loadedRadius);
-            if (m.isHost) Authority::SetHost(m.senderId);
+            if (m.isHost) {
+                Authority::SetHost(m.senderId);
+                RefreshQuestContext();
+            }
             if (IsHost()) {
                 if (same) {
                     g_badSenders.erase(m.senderId);
@@ -1690,7 +1695,8 @@ namespace F4MP::Coop
 
         // ---------- quests ----------
 
-        std::deque<CoopQuestStageMsg> g_questBacklog;          // join catch-up, applied a few per tick
+        std::deque<CoopQuestStageMsg> g_questBacklog;          // ordered live stages and join catch-up
+        std::deque<std::pair<uint32_t, uint16_t>> g_snapshotOut;
         // Applied stages are checked a moment later (the console runs the command on its own time).
         struct QuestCheck { uint32_t quest; uint16_t stage; Clock::time_point at; };
         std::vector<QuestCheck> g_pendingQuestCheck;
@@ -1710,6 +1716,48 @@ namespace F4MP::Coop
         // Stages we're applying from the network: their own SetStage (the console fallback goes through the
         // hook) isn't this game's progress, not sent back.
         std::unordered_map<uint32_t, std::unordered_set<uint16_t>> g_stagesApplying;
+
+        struct QuestContext {
+            uint64_t session = 0;
+            uint32_t host = 0;
+            bool enabled = false;
+            Clock::time_point joined{}, lastTick{}, resumeAfter{}, requestedAt{}, lastReply{};
+            const char* hold = nullptr;
+        };
+        QuestContext g_questRun;
+
+        void ResetQuestSync()
+        {
+            g_questRun = {};
+            g_questBacklog.clear();
+            g_snapshotOut.clear();
+            g_pendingQuestCheck.clear();
+            g_questStages.clear();
+            g_stagesDone.clear();
+            g_stagesApplying.clear();
+            g_questBaseline = g_snapshotRequested = false;
+            g_lastQuestPoll = {};
+            std::lock_guard lock(g_stageLock);
+            g_stagesSet.clear();
+        }
+
+        void RefreshQuestContext()
+        {
+            const auto session = NetworkClient::GetInstance().ActiveSession();
+            const auto host = Authority::HostId();
+            if (session != g_questRun.session || host != g_questRun.host || g_settings.quests != g_questRun.enabled) {
+                ResetQuestSync();
+                g_questRun.session = session;
+                g_questRun.host = host;
+                g_questRun.enabled = g_settings.quests;
+                g_questRun.joined = Clock::now();
+            }
+            if (!g_settings.questCatchUp && g_snapshotRequested) {
+                std::erase_if(g_questBacklog, [](const auto& m) { return m.isSnapshot != 0; });
+                g_snapshotRequested = false;
+                g_questRun.lastReply = {};
+            }
+        }
 
         using SetStageFn = bool (*)(RE::TESQuest*, std::uint16_t);
         REL::Relocation<SetStageFn> g_setStage{ RE::ID::TESQuest::SetStage };
@@ -1883,10 +1931,29 @@ namespace F4MP::Coop
             return false;
         }
 
+        // These vanilla fragments run a cutscene on the local player. Some hide the screen
+        // and then call Utility.Wait (which cannot finish under a modal menu) before moving
+        // the player and releasing input. Leave the actual interaction to each player's game.
+        bool IsLocalTransitionStage(const char* id, uint16_t stage)
+        {
+            if (!id || !*id) return false;
+            if (_stricmp(id, "DLC03MQ06_WindFarmHandling") == 0) return stage == 5;
+            if (_stricmp(id, "DLC03MQ05") == 0 || _stricmp(id, "DLC03MQ06a") == 0) return stage == 200;
+            if (_stricmp(id, "MS07b") == 0) return stage == 35 || stage == 37;
+            // Launch countdown forces a save; detonation can kill/fade the local player.
+            if (_stricmp(id, "DLC03MQ06_NukeHandling") == 0) return stage == 100 || stage == 150;
+            return false;
+        }
+
+        bool IsLocalQuestStage(const char* id, uint16_t stage)
+        {
+            return IsLocalCompanionStage(id, stage) || IsLocalTransitionStage(id, stage);
+        }
+
         bool SendQuestStage(uint32_t fid, uint16_t stage, bool request, bool snapshot)
         {
             auto* q = LookupForm<RE::TESQuest>(fid);
-            if (!IsTrackedQuest(q) || IsLocalCompanionStage(q->formEditorID.c_str(), stage)) return false;
+            if (!IsTrackedQuest(q) || IsLocalQuestStage(q->formEditorID.c_str(), stage)) return false;
             CoopQuestStageMsg msg{};
             msg.questFormId = fid;
             msg.stage = stage;
@@ -1932,22 +1999,16 @@ namespace F4MP::Coop
             }
             g_stats.trackedQuests = tracked;
 
-            // Join-time catch-up: while playing as a guest, the host's story is the story (it
-            // rewrites quest progress in the joiner's own save). Asked once they've arrived.
-            static Clock::time_point s_connectedAt{};
-            if (s_connectedAt == Clock::time_point{} || !g_questBaseline) s_connectedAt = Clock::now();
-            if (!host && !g_snapshotRequested && g_settings.questCatchUp && Clock::now() - s_connectedAt > std::chrono::seconds(10)) {
-                g_snapshotRequested = true;
-                Send(MessageType::CoopQuestSnapshotReq, CoopQuestSnapshotReqMsg{});
-                REX::INFO("[Coop] asked the host for its quest progress");
-            }
             g_questBaseline = true;
         }
 
         bool SendsQuestProgress(bool a_host)
         {
             if (a_host || g_settings.shareMyQuests) return true;
-            return g_settings.questCatchUp && g_snapshotRequested && g_questBacklog.empty();
+            // The queue now holds live updates too. Only pending catch-up should
+            // suppress the guest's own progress as it did before.
+            return g_settings.questCatchUp && g_snapshotRequested &&
+                std::none_of(g_questBacklog.begin(), g_questBacklog.end(), [](const auto& m) { return m.isSnapshot != 0; });
         }
 
         void DrainStagesSet()
@@ -1988,24 +2049,87 @@ namespace F4MP::Coop
         }
 
         bool ApplyQuestStage(const CoopQuestStageMsg& m);
-        // The join catch-up brings the host's stage for every quest at once (hundreds): applied a few per
-        // tick so the console and quest scripts aren't flooded in one frame.
-
-        void OnQuestStage(const CoopQuestStageMsg& m)
+        void OnQuestStage(const CoopQuestStageMsg& m, Clock::time_point receivedAt)
         {
-            if (m.isSnapshot) { if (g_questBacklog.size() < 32768) g_questBacklog.push_back(m); return; }
-            ApplyQuestStage(m);
+            // The relay broadcasts every snapshot, even when a different guest requested it.
+            if (m.isRequest) {
+                if (!IsHost() || m.isSnapshot) return;
+            } else if (IsHost() || !m.senderId || m.senderId != g_questRun.host) return;
+            if (m.isSnapshot) {
+                if (!g_settings.questCatchUp || !g_snapshotRequested || receivedAt < g_questRun.requestedAt) return;
+                // No end marker on the existing wire. A gap in *receive* time ends the response,
+                // regardless of how long the main thread took to process its inbox.
+                if (g_questRun.lastReply == Clock::time_point{}) {
+                    // An empty or lost reply must not accept a different player's
+                    // broadcast for the rest of the session.
+                    if (receivedAt - g_questRun.requestedAt > std::chrono::seconds(30)) return;
+                } else if (receivedAt - g_questRun.lastReply > std::chrono::seconds(10)) return;
+                g_questRun.lastReply = receivedAt;
+            }
+            if (g_questBacklog.size() < 32768) g_questBacklog.push_back(m);
+        }
+
+        const char* QuestBlockReason()
+        {
+            auto* ui = RE::UI::GetSingleton();
+            if (!ui) return "no UI";
+            for (const char* name : { "LoadingMenu", "MessageBoxMenu", "FaderMenu", "LevelUpMenu",
+                                      "MainMenu", "PauseMenu", "PipboyMenu", "Console" })
+                if (ui->GetMenuOpen(name)) return name;
+            if (ui->menuMode > 0 || WorldPause::LocalPaused()) return "menu pause";
+            if (QuestTravelPending()) return "travel";
+            if (!g_questRun.host || !Authority::HostAreaKnown()) return "waiting for host";
+            return nullptr;
+        }
+
+        bool QuestReplayReady()
+        {
+            if (!g_questRun.enabled || !g_questRun.session ||
+                g_questRun.session != NetworkClient::GetInstance().ActiveSession() ||
+                g_questRun.host != Authority::HostId()) return false;
+            const auto now = Clock::now();
+            if (const auto* reason = QuestBlockReason()) {
+                if (!g_questRun.hold || std::strcmp(g_questRun.hold, reason) != 0)
+                    REX::INFO("[QuestSync] paused: {} ({} queued)", reason, g_questBacklog.size());
+                g_questRun.hold = reason;
+                g_questRun.resumeAfter = now + std::chrono::seconds(2);
+                return false;
+            }
+            if (now < g_questRun.resumeAfter) return false;
+            if (g_questRun.hold) {
+                REX::INFO("[QuestSync] resumed after {} ({} queued)", g_questRun.hold, g_questBacklog.size());
+                g_questRun.hold = nullptr;
+            }
+            return true;
         }
 
         void DrainQuestBacklog()
         {
+            const auto now = Clock::now();
+            // A loading screen can suspend the tick itself. Do not spend the settling
+            // interval inside that stall, even if the body tick hasn't noticed it yet.
+            if (now - g_questRun.lastTick > std::chrono::seconds(1))
+                g_questRun.resumeAfter = now + std::chrono::seconds(2);
+            g_questRun.lastTick = now;
+            const bool ask = !IsHost() && g_questBaseline && !g_snapshotRequested &&
+                g_settings.questCatchUp && now - g_questRun.joined > std::chrono::seconds(10);
+            if (!ask && g_questBacklog.empty() && !g_questRun.hold) return;
+            if (!QuestReplayReady()) return;
+            if (ask) {
+                g_snapshotRequested = true;
+                g_questRun.requestedAt = now;
+                Send(MessageType::CoopQuestSnapshotReq, CoopQuestSnapshotReqMsg{});
+                REX::INFO("[Coop] asked the host for its quest progress");
+            }
             // Up to 4 stages really set per tick; the ones already done or behind cost nothing and don't count.
             int applied = 0, looked = 0;
             while (applied < 4 && looked < 256 && !g_questBacklog.empty()) {
                 const auto m = g_questBacklog.front();
                 g_questBacklog.pop_front();
                 ++looked;
-                if (ApplyQuestStage(m)) ++applied;
+                if (!ApplyQuestStage(m)) continue;
+                ++applied;
+                if (!QuestReplayReady()) break;
             }
         }
 
@@ -2026,10 +2150,11 @@ namespace F4MP::Coop
             if (!m.isRequest && host) return false;   // the host is the source of truth
             // Older peers can send these in both live updates and join snapshots.
             // Reject before native SetStage, console fallback, or marking the stage done.
-            if (IsLocalCompanionStage(q->formEditorID.c_str(), m.stage)) {
+            const char* id = q->formEditorID.c_str();
+            if (IsLocalQuestStage(id, m.stage)) {
                 static unsigned skipped = 0;
                 if (skipped++ < 30)
-                    REX::INFO("[Coop] local companion stage {} {} ignored from player {}", q->formEditorID.c_str(), m.stage, m.senderId);
+                    REX::INFO("[QuestSync] local stage {} {} ignored from player {}", id, m.stage, m.senderId);
                 return false;
             }
             if (q->currentStage == m.stage) return false;
@@ -2044,6 +2169,13 @@ namespace F4MP::Coop
             }
 
             const uint16_t before = q->currentStage;
+            // Papyrus opens the perk message asynchronously. Yield this batch before
+            // the next fragment, even if the UI hasn't entered menu mode yet.
+            if (id && ((_stricmp(id, "DLC03MQ05") == 0 && m.stage == 1000) ||
+                       (_stricmp(id, "DLC03MQ06") == 0 && (m.stage == 255 || m.stage == 530)))) {
+                g_questRun.resumeAfter = Clock::now() + std::chrono::seconds(2);
+                REX::INFO("[QuestSync] waiting for perk message: {} {}", id, m.stage);
+            }
             bool ok = q->SetStage(m.stage);
             const char* how = "SetStage";
             if (!ok) {
@@ -2069,8 +2201,6 @@ namespace F4MP::Coop
 
         // The snapshot goes out ~2000 stages a second: the server drops anything over 6000/s from one game, and a
         // host with many quests done has thousands of stages.
-        std::deque<std::pair<uint32_t, uint16_t>> g_snapshotOut;
-
         void DrainSnapshotOut()
         {
             for (int i = 0; i < 200 && !g_snapshotOut.empty(); ++i) {
@@ -2095,11 +2225,11 @@ namespace F4MP::Coop
                 // so a joiner missed everything the earlier stages' scripts did).
                 const auto before = g_snapshotOut.size();
                 for (uint16_t st : DoneStages(q)) {
-                    if (st == q->currentStage || IsLocalCompanionStage(q->formEditorID.c_str(), st)) continue;
+                    if (st == q->currentStage || IsLocalQuestStage(q->formEditorID.c_str(), st)) continue;
                     g_snapshotOut.emplace_back(q->GetFormID(), st);
                     ++earlier;
                 }
-                if (!IsLocalCompanionStage(q->formEditorID.c_str(), q->currentStage))
+                if (!IsLocalQuestStage(q->formEditorID.c_str(), q->currentStage))
                     g_snapshotOut.emplace_back(q->GetFormID(), q->currentStage);
                 if (g_snapshotOut.size() != before) ++n;
             }
@@ -3354,6 +3484,8 @@ namespace F4MP::Coop
         {
             if (receivedAt >= g_referencesSince) return false;
             switch (type) {
+            case MessageType::CoopQuestStage:
+            case MessageType::CoopQuestSnapshotReq:
             case MessageType::CoopDynamicActor:
             case MessageType::CoopContainerSnapshotReq:
             case MessageType::CoopContainerSnapshot:
@@ -3561,7 +3693,7 @@ namespace F4MP::Coop
                 if (auto* m = As<CoopContainerSnapshotMsg>(item); m && g_settings.items) OnSnapshot(*m);
                 break;
             case MessageType::CoopQuestStage:
-                if (auto* m = As<CoopQuestStageMsg>(item); m && g_settings.quests) OnQuestStage(*m);
+                if (auto* m = As<CoopQuestStageMsg>(item); m && g_settings.quests) OnQuestStage(*m, item.receivedAt);
                 break;
             case MessageType::CoopQuestSnapshotReq:
                 if (g_settings.quests) OnQuestSnapshotRequest();
@@ -3676,6 +3808,7 @@ namespace F4MP::Coop
         if (g_outfitSession && g_outfitSession != session) {
             ResetBodyEquipment();
             ResetDrops();
+            g_helloSent = false;  // reconnect before the offline tick: ask the new host again
         }
         g_outfitSession = session;
         CalmBodyHitNpcs();
@@ -3711,6 +3844,7 @@ namespace F4MP::Coop
             }
         }
         Authority::Refresh();
+        RefreshQuestContext();
         { SlowWatch w("inbox"); for (auto& item : net.DrainCoopInbox()) Dispatch(item); }
         SendOwnVitals();   // health on name tags works whatever the plugin lists
         if (IsLoadOrderMismatch()) {
@@ -3802,6 +3936,7 @@ namespace F4MP::Coop
 
     void OnGameLoaded()
     {
+        ResetQuestSync();
         ResetDrops();
         ResetBodyEquipment();
         ResetReferenceCaches();
@@ -3841,14 +3976,10 @@ namespace F4MP::Coop
         Downed::OnDisconnected();
         Wars::MyCamp::Reset();
         g_pendingSnapshot.clear();
-        g_questStages.clear();
-        g_questBacklog.clear();
-        g_snapshotOut.clear();
+        ResetQuestSync();
         g_doorMismatch.clear();
         g_doorsUsed.clear();
         g_lockWatch.clear();
-        g_questBaseline = false;
-        g_snapshotRequested = false;
         g_helloSent = false;
         g_hostMismatch = false;
         g_badSenders.clear();

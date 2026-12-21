@@ -1,4 +1,4 @@
-"""Exercise real quest send, catch-up and receive paths without starting the game."""
+"""Exercise quest send, catch-up, modal pause, travel and receive paths without starting the game."""
 from msvc_check import root, run_check
 
 src = root / "client-ng/src"
@@ -10,6 +10,13 @@ def section(text, first, after):
     start = text.index(first)
     return text[start:text.index(after, start)]
 
+
+for start, end in (("void OnGameLoaded()", "void OnDisconnected()"),
+                   ("void OnDisconnected()", "bool GetPlayerVitals(")):
+    assert "ResetQuestSync();" in section(coop, start, end)
+tick = section(coop, "void Tick()", "static void ResetBodyEquipment()\n    {")
+assert tick.index("RefreshQuestContext();") < tick.index("net.DrainCoopInbox()") < tick.index("DrainQuestBacklog();")
+assert "OnQuestStage(*m, item.receivedAt)" in coop
 
 cpp = r"""
 #include <algorithm>
@@ -25,10 +32,39 @@ cpp = r"""
 #include <unordered_set>
 #include <utility>
 #include <vector>
-using Clock = std::chrono::steady_clock;
+using namespace std::chrono_literals;
+struct Clock {
+    using time_point=std::chrono::steady_clock::time_point;
+    static inline time_point t{100s};
+    static auto now(){return t;}
+};
+struct NetworkClient {
+    uint64_t session=1;
+    static NetworkClient& GetInstance(){static NetworkClient n;return n;}
+    uint64_t ActiveSession() const{return session;}
+};
+namespace Authority {
+    uint32_t owner=126;
+    bool known=true;
+    uint32_t HostId(){return owner;}
+    bool HostAreaKnown(){return known;}
+}
+namespace WorldPause {
+    bool paused=false;
+    bool LocalPaused(){return paused;}
+}
+bool travel=false;
+bool QuestTravelPending(){return travel;}
 """ + section(wire, "struct CoopQuestStageMsg {", "struct CoopDynamicActorMsg {") + r"""
 namespace RE {
     static unsigned nativeCalls, consoleCalls;
+    struct UI {
+        int menuMode=0;
+        std::string menu;
+        bool GetMenuOpen(const char* name) const {return menu==name;}
+        static UI* GetSingleton(){static UI ui;return &ui;}
+    };
+    bool promptNext=false;
     struct TESQuest {
         uint32_t id;
         std::string formEditorID;
@@ -39,6 +75,7 @@ namespace RE {
         const char* GetFullName() const {return "localized title";}
         bool SetStage(uint16_t stage) {
             ++nativeCalls;
+            if(promptNext){promptNext=false;UI::GetSingleton()->menu="MessageBoxMenu";}
             if (canSet) currentStage=stage;
             return canSet;
         }
@@ -55,12 +92,13 @@ template<class T> T* LookupForm(uint32_t fid) {
     for(auto* q:RE::TESDataHandler::GetSingleton()->list) if(q->id==fid)return q;
     return nullptr;
 }
-struct { bool questCatchUp=false, shareMyQuests=true; } g_settings;
+struct { bool questCatchUp=false, shareMyQuests=true, quests=true; } g_settings;
 struct { unsigned trackedQuests=0, questStagesApplied=0, applied=0; } g_stats;
 enum class MessageType { CoopQuestStage, CoopQuestSnapshotReq };
 std::vector<CoopQuestStageMsg> packets;
 void Send(MessageType,CoopQuestStageMsg msg){packets.push_back(msg);}
-void Send(MessageType,CoopQuestSnapshotReqMsg){}
+unsigned requests=0;
+void Send(MessageType,CoopQuestSnapshotReqMsg){++requests;}
 bool host;
 bool IsHost(){return host;}
 """ + section(coop, "std::deque<CoopQuestStageMsg> g_questBacklog", "using SetStageFn =") + r"""
@@ -68,6 +106,14 @@ bool GameStageDone(uint32_t,uint16_t){return false;}
 bool StageDone(uint32_t id,uint16_t stage){return g_stagesDone[id].contains(stage);}
 auto DoneStages(RE::TESQuest* q){return q->done;}
 """ + section(coop, "bool IsTrackedQuest(", "// ---------- combat animations") + r"""
+void OnQuestStage(const CoopQuestStageMsg& m){OnQuestStage(m,Clock::now());}
+void tick(int n=1) {
+    while(n-- > 0) {
+        Clock::t+=100ms;
+        RefreshQuestContext();
+        if(g_settings.quests) DrainQuestBacklog();
+    }
+}
 int main(){
     // Real editor IDs, arbitrary full IDs so a DLC load-order change cannot affect protection.
     RE::TESQuest ada{0x090024de,"DLC01COMRobotCompanion",0,{10,70,80}};
@@ -126,10 +172,13 @@ int main(){
     packets.clear();ada.currentStage=0;ada.canSet=false;deacon.currentStage=1;
     arena.currentStage=10;parent.currentStage=0;parent.canSet=false;
     host=false;
-    OnQuestStage({83,ada.id,70,0,1});
-    OnQuestStage({83,ada.id,80,0,1});
-    OnQuestStage({87,deacon.id,70,0,0});
-    OnQuestStage({87,deacon.id,80,0,0});
+    g_settings.questCatchUp=true;
+    RefreshQuestContext(); PollQuests(); tick(110);
+    assert(requests==1 && g_snapshotRequested);
+    OnQuestStage({126,ada.id,70,0,1});
+    OnQuestStage({126,ada.id,80,0,1});
+    OnQuestStage({126,deacon.id,70,0,0});
+    OnQuestStage({126,deacon.id,80,0,0});
     OnQuestStage({126,parent.id,210,0,1});
     OnQuestStage({126,parent.id,300,0,1});
     OnQuestStage({126,parent.id,1000,0,1});
@@ -139,19 +188,22 @@ int main(){
     assert(g_questBacklog.empty());
     OnQuestStage({126,arena.id,11,0,0});
     OnQuestStage({126,parent.id,210,0,0});
+    tick();
     host=true;
     OnQuestStage({84,ada.id,80,1,0});
     OnQuestStage({84,deacon.id,90,1,0});
     OnQuestStage({127,arena.id,11,1,0});
     OnQuestStage({127,parent.id,300,1,0});
+    tick();
     assert(arena.currentStage==10 && parent.currentStage==0);
     assert(!RE::nativeCalls && !RE::consoleCalls && packets.empty());
     assert(g_pendingQuestCheck.empty() && g_stagesDone.empty() && g_stagesApplying.empty());
     assert(!g_stats.applied && ada.currentStage==0 && deacon.currentStage==1);
     OnQuestStage({84,deacon.id,405,1,0});
+    tick();
     assert(packets.size()==1 && packets[0].stage==405 && !packets[0].isRequest);
     host=false;
-    OnQuestStage({83,story.id,90,0,1});DrainQuestBacklog();
+    OnQuestStage({126,story.id,90,0,1});DrainQuestBacklog();
     assert(story.currentStage==90 && deacon.currentStage==405 && RE::nativeCalls==2);
     assert(!RE::consoleCalls && g_stats.applied==2);
 
@@ -160,13 +212,13 @@ int main(){
     RE::TESQuest robotStory{0x0b002833,"DLC01MQ04",0,{}};
     RE::TESDataHandler::GetSingleton()->list.push_back(&robotStory);
     packets.clear();
-    OnQuestStage({83,robotStory.id,1,0,0});
+    OnQuestStage({126,robotStory.id,1,0,0});tick();
     assert(robotStory.currentStage==0 && RE::nativeCalls==2);
     assert(robotStory.SetStage(1));
     g_stagesSet={{robotStory.id,1}};
     DrainStagesSet();
     assert(packets.empty() && g_stagesDone[robotStory.id].contains(1));
-    OnQuestStage({83,robotStory.id,186,0,1});
+    OnQuestStage({126,robotStory.id,186,0,1});
     DrainQuestBacklog();
     assert(robotStory.currentStage==186 && RE::nativeCalls==4);
     assert(robotStory.SetStage(190));
@@ -186,8 +238,112 @@ int main(){
     DrainQuestBacklog();
     assert(other.currentStage==11);
     OnQuestStage({126,other.id,1000,0,0});
+    tick();
     assert(other.currentStage==1000);
-    std::puts("Companion and Battlezone quest checks passed");
+
+    // No snapshot during the initial trip or on the first frame after a long loading stall.
+    ResetQuestSync(); RefreshQuestContext(); PollQuests();
+    travel=true; tick(150); assert(requests==1);
+    OnQuestStage({126,story.id,91,0,1}); // another joiner's broadcast
+    OnQuestStage({126,story.id,92,0,0});
+    assert(g_questBacklog.size()==1);
+    Clock::t+=160s; travel=false; tick(20);
+    assert(requests==1 && story.currentStage==90);
+    tick(); assert(requests==2 && story.currentStage==92);
+    OnQuestStage({126,story.id,94,0,1},Clock::now()-1s);
+    OnQuestStage({125,story.id,95,0,1});
+    OnQuestStage({125,story.id,96,0,0});
+    assert(g_questBacklog.empty());
+
+    // Reward message opens asynchronously, as in the two Far Harbor traces.
+    RE::TESQuest perk{0x03001b43,"DLC03MQ05",950,{}};
+    RE::TESQuest second{0x03001b44,"DLC03MQ06",250,{}};
+    RE::TESQuest wind{0x0301ac2b,"DLC03MQ06_WindFarmHandling",2,{},false};
+    auto& list=RE::TESDataHandler::GetSingleton()->list;
+    list.insert(list.end(),{&perk,&second,&wind});
+    auto& ui=*RE::UI::GetSingleton();
+    OnQuestStage({126,perk.id,1000,0,1});
+    OnQuestStage({126,second.id,255,0,1});
+    OnQuestStage({126,wind.id,5,0,1});
+    OnQuestStage({126,story.id,93,0,0});
+    g_settings.shareMyQuests=false;
+    assert(!SendsQuestProgress(false));
+    tick(4); assert(perk.currentStage==1000 && second.currentStage==250);
+    ui.menu="MessageBoxMenu"; tick(150);
+    assert(g_questBacklog.size()==3 && second.currentStage==250);
+    ui.menu.clear();tick(19);assert(second.currentStage==250);
+    tick(); assert(second.currentStage==255 && story.currentStage==92);
+    ui.menuMode=1;tick(25);ui.menuMode=0;
+    ui.menu="FaderMenu";tick(30);
+    ui.menu="LoadingMenu";tick(20);
+    assert(story.currentStage==92 && g_questBacklog.size()==2);
+    ui.menu.clear(); tick(21);
+    assert(wind.currentStage==2 && !RE::consoleCalls && !g_stagesDone.contains(wind.id));
+    assert(story.currentStage==93 && g_questBacklog.empty());
+    OnQuestStage({126,story.id,94,0,1}); // later unsolicited broadcast
+    assert(g_questBacklog.empty());
+
+    // A modal raised by a normal stage stops even the rest of the same tick.
+    RE::promptNext=true;
+    OnQuestStage({126,story.id,94,0,0}); OnQuestStage({126,story.id,95,0,0});
+    assert(SendsQuestProgress(false));
+    g_settings.shareMyQuests=true;
+    tick();assert(story.currentStage==94 && g_questBacklog.size()==1);
+    ui.menu.clear(); WorldPause::paused=true; tick(30); WorldPause::paused=false;
+    tick(20);assert(story.currentStage==95);
+    travel=true;OnQuestStage({126,story.id,96,0,0});tick(20);
+    assert(story.currentStage==95);
+    travel=false;tick(21);assert(story.currentStage==96);
+
+    // Skip only the fragments that take over the local screen/controls or trigger a nuke.
+    for(const auto& [id,stage]:std::vector<std::pair<const char*,uint16_t>>{
+          {"DLC03MQ05",200},{"dlc03mq06A",200},{"MS07b",35},{"ms07B",37},
+          {"DLC03MQ06_NukeHandling",100},{"DLC03MQ06_NukeHandling",150},
+          {"DLC03MQ06_WindFarmHandling",5}}) {
+        RE::TESQuest test{0xb000344,id,0,{},false};list.push_back(&test);
+        unsigned before=RE::nativeCalls;
+        OnQuestStage({126,test.id,stage,0,0});tick();
+        assert(!SendQuestStage(test.id,stage,false,true));
+        assert(!SendQuestStage(test.id,stage,true,false));
+        assert(!RE::consoleCalls && RE::nativeCalls==before);
+        list.pop_back();
+    }
+    assert(!IsLocalQuestStage("MS07b",40) && !IsLocalQuestStage("DLC03MQ05",1000));
+    assert(!IsLocalQuestStage("DLC03MQ06",255) && !IsLocalQuestStage("DLC03MQ06_WindFarmHandling",10));
+    assert(!IsLocalQuestStage("DLC03MQ06_WindFarmHandlingOther",5));
+    wind.canSet=true;assert(wind.SetStage(5)); // native interaction remains intact
+    g_stagesSet={{wind.id,5}};packets.clear();DrainStagesSet();assert(packets.empty());
+    wind.done={2,5};wind.currentStage=10;
+    host=true;OnQuestSnapshotRequest();DrainSnapshotOut();
+    bool safe=false;
+    for(const auto& p:packets) if(p.questFormId==wind.id){assert(p.stage!=5);safe|=p.stage==10;}
+    assert(safe);packets.clear();
+    ui.menu="MessageBoxMenu";OnQuestStage({84,story.id,97,1,0});tick(21);
+    assert(story.currentStage==96 && packets.empty());
+    ui.menu.clear();tick(20);assert(story.currentStage==97 && packets.size()==1);
+
+    // Never let deferred work cross a load, disabled setting, host or session change.
+    host=false;ui.menuMode=1;
+    for(int i=0;i<4;++i) {
+        OnQuestStage({Authority::owner,story.id,98,0,0});tick();assert(!g_questBacklog.empty());
+        g_stagesSet={{story.id,20}};g_stagesApplying[story.id].insert(21);
+        if(i==0) ResetQuestSync();
+        if(i==1) ++NetworkClient::GetInstance().session;
+        if(i==2) ++Authority::owner;
+        if(i==3) g_settings.quests=false;
+        tick();
+        assert(g_questBacklog.empty() && g_pendingQuestCheck.empty() && g_stagesSet.empty()
+               && g_stagesDone.empty() && g_stagesApplying.empty() && !g_snapshotRequested);
+        g_settings.quests=true; tick();
+    }
+    ui.menuMode=0;tick(30);assert(story.currentStage==97);
+    PollQuests(); tick(110); assert(g_snapshotRequested);
+    tick(310); // no snapshot reply, and a different player joins later
+    OnQuestStage({Authority::owner,story.id,98,0,1});
+    assert(g_questBacklog.empty());
+    OnQuestStage({Authority::owner,story.id,99,0,0});
+    tick();assert(story.currentStage==99);
+    std::puts("Companion, Battlezone, travel, Far Harbor, modal and quest session checks passed");
 }
 """
 run_check(cpp, "companion-quests-")

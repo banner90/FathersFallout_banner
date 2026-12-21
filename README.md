@@ -1,10 +1,12 @@
-# Coop Relay 0.30.10
+# Coop Relay 0.30.11
 
 Unofficial modified Windows x64 client by banner90.
 
-Use the **same client build on every PC** with the 0.30.1 dedicated server. Back up the save and its matching .f4se file. Keep the DLL in the launcher’s mod folder and in Data/F4SE/Plugins identical. Check F1 for **Coop Relay 0.30.10 (modified, test)**.
+Use the **same client build on every PC** with the 0.30.1 dedicated server. Back up the save and its matching .f4se file. Keep the DLL in the launcher’s mod folder and in Data/F4SE/Plugins identical. Check F1 for **Coop Relay 0.30.11 (modified, test)**.
 
 Loot is shared. If a guest takes items from a fixed container before its contents arrive, the host confirms the removal before sending the remaining inventory. The server cannot arbitrate simultaneous pickups by two players.
+
+Each player advances Nuka-World’s Galactic Zone main quest and RobCo Battlezone locally. For ground trades, wait for the item to appear on the other player’s screen before picking it up again.
 
 Use a separate test save from before the problem. The client cannot restore lost buildings or repair an existing save that points to a deleted power armor frame.
 

@@ -15,7 +15,8 @@ assert "ResetBodyEquipment();" in section("void OnGameLoaded()", "void OnDisconn
 assert "ResetBodyEquipment();" in section("void OnDisconnected()", "bool GetPlayerVitals(")
 assert "before->count && !after->count" in source
 assert "ObservePlayerArmor(m->senderId, m->inArmor != 0, item.receivedAt);" in source
-assert "g_outfitSession != session) ResetBodyEquipment();" in source
+session_change = section("if (g_outfitSession && g_outfitSession != session) {", "\n        }")
+assert "ResetBodyEquipment();" in session_change and "ResetDrops();" in session_change
 cpp = r"""
 #include <algorithm>
 #include <cassert>

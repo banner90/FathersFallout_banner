@@ -73,7 +73,9 @@ int main(){
     RE::TESQuest ada{0x090024de,"DLC01COMRobotCompanion",0,{10,70,80}};
     RE::TESQuest deacon{0xbbd9b,"COMDeacon",1,{1,70,80,405}};
     RE::TESQuest story{0x900,"OtherQuest",10,{10,70,80}};
-    RE::TESDataHandler::GetSingleton()->list={&ada,&deacon,&story};
+    RE::TESQuest arena{0x0a0295c8,"DLC04GZBattlezone",0,{10,11,65,1000}};
+    RE::TESQuest parent{0x0a01e34a,"dlc04gzMAINquest",0,{210,300,1000}};
+    RE::TESDataHandler::GetSingleton()->list={&ada,&deacon,&story,&arena,&parent};
     for(const auto* quest:{"COMCait","COMCodsworth","COMCurie","COMDanse","comDEACON",
         "COMHancock","COMMacCready","COMNick","COMPiper","COMPreston","COMStrong","COMX688",
         "DLC01COMRobotCompanion","DLC01COMRobotCompanionBleep","DLC01COMRobotCompanionOther",
@@ -93,19 +95,26 @@ int main(){
     for(bool asHost:{false,true}){
         host=asHost;packets.clear();g_questStages.clear();g_questBaseline=false;
         ada.currentStage=0;deacon.currentStage=1;story.currentStage=10;
+        arena.currentStage=10;parent.currentStage=0;
         PollQuests();
         ada.currentStage=70;deacon.currentStage=80;story.currentStage=70;
+        arena.currentStage=11;parent.currentStage=210;
         PollQuests();
+        assert(g_stats.trackedQuests==3);
         assert(packets.size()==1 && packets[0].questFormId==story.id && packets[0].isRequest==!host);
         packets.clear();
-        g_stagesSet={{ada.id,80},{deacon.id,90},{deacon.id,405}};
+        g_stagesSet={{ada.id,80},{deacon.id,90},{deacon.id,405},{arena.id,11},{parent.id,210}};
         DrainStagesSet();
         assert(packets.size()==1 && packets[0].stage==405 && packets[0].isRequest==!host);
+        assert(!SendQuestStage(arena.id,11,!host,false) && !SendQuestStage(parent.id,300,!host,false));
     }
     g_stagesDone.clear(); packets.clear();
     host=true;ada.currentStage=80;deacon.currentStage=405;story.currentStage=80;
+    arena.currentStage=parent.currentStage=1000;
     OnQuestSnapshotRequest();
     assert(g_snapshotOut.size()==6); // Ada 10, Deacon 1/405, story 10/70/80
+    g_snapshotOut.emplace_back(arena.id,11);   // final send guard, even if already queued
+    g_snapshotOut.emplace_back(parent.id,1000);
     DrainSnapshotOut();
     assert(packets.size()==6);
     for(const auto& p:packets){
@@ -115,15 +124,27 @@ int main(){
     }
     // Unpatched peers can still send a join snapshot, broadcast or request.
     packets.clear();ada.currentStage=0;ada.canSet=false;deacon.currentStage=1;
+    arena.currentStage=10;parent.currentStage=0;parent.canSet=false;
     host=false;
     OnQuestStage({83,ada.id,70,0,1});
     OnQuestStage({83,ada.id,80,0,1});
     OnQuestStage({87,deacon.id,70,0,0});
     OnQuestStage({87,deacon.id,80,0,0});
+    OnQuestStage({126,parent.id,210,0,1});
+    OnQuestStage({126,parent.id,300,0,1});
+    OnQuestStage({126,parent.id,1000,0,1});
+    OnQuestStage({126,arena.id,11,0,1});
+    OnQuestStage({126,arena.id,1000,0,1});
     DrainQuestBacklog();
+    assert(g_questBacklog.empty());
+    OnQuestStage({126,arena.id,11,0,0});
+    OnQuestStage({126,parent.id,210,0,0});
     host=true;
     OnQuestStage({84,ada.id,80,1,0});
     OnQuestStage({84,deacon.id,90,1,0});
+    OnQuestStage({127,arena.id,11,1,0});
+    OnQuestStage({127,parent.id,300,1,0});
+    assert(arena.currentStage==10 && parent.currentStage==0);
     assert(!RE::nativeCalls && !RE::consoleCalls && packets.empty());
     assert(g_pendingQuestCheck.empty() && g_stagesDone.empty() && g_stagesApplying.empty());
     assert(!g_stats.applied && ada.currentStage==0 && deacon.currentStage==1);
@@ -152,7 +173,21 @@ int main(){
     g_stagesSet={{robotStory.id,190}};
     DrainStagesSet();
     assert(packets.size()==1 && packets[0].isRequest && packets[0].stage==190);
-    std::puts("Companion quest checks passed");
+    // Entering the actual arena can still advance the local game. A similarly named
+    // quest and matching stage numbers elsewhere must continue to sync.
+    packets.clear();
+    assert(arena.SetStage(11));
+    g_stagesSet={{arena.id,11}};
+    DrainStagesSet();
+    assert(packets.empty() && arena.currentStage==11);
+    RE::TESQuest other{0x0a00beef,"DLC04GZBattlezoneCustom",0,{}};
+    RE::TESDataHandler::GetSingleton()->list.push_back(&other);
+    OnQuestStage({126,other.id,11,0,1});
+    DrainQuestBacklog();
+    assert(other.currentStage==11);
+    OnQuestStage({126,other.id,1000,0,0});
+    assert(other.currentStage==1000);
+    std::puts("Companion and Battlezone quest checks passed");
 }
 """
 run_check(cpp, "companion-quests-")

@@ -1483,6 +1483,7 @@ namespace F4MP::Workshop
             for (auto& [fid, t] : g_tracked)
                 if (t.shared && t.key.owner && t.key.ref) rows.push_back({ fid, t.key.owner, t.key.ref });
             Wars::OnSave(a_intfc);   // nothing unless this is a Wasteland Wars world
+            DynamicActors::OnSave(a_intfc);
             if (!a_intfc->OpenRecord(kRecordBuilds, 1)) return;
             const uint32_t n = static_cast<uint32_t>(rows.size());
             a_intfc->WriteRecordData(n);
@@ -1498,6 +1499,7 @@ namespace F4MP::Workshop
 
         void OnRevert(const F4SE::SerializationInterface*)
         {
+            DynamicActors::OnRevert();
             Wars::OnRevert();
             g_hidden.clear();
             g_tracked.clear();
@@ -1512,6 +1514,7 @@ namespace F4MP::Workshop
             uint32_t type = 0, version = 0, length = 0;
             size_t loaded = 0;
             while (a_intfc->GetNextRecordInfo(type, version, length)) {
+                if (type == DynamicActors::kMirrorRecord) { DynamicActors::OnLoadRecord(a_intfc, version, length); continue; }
                 if (type == Wars::kRecord) { Wars::OnLoadRecord(a_intfc, version, length); continue; }
                 if (type == kRecordHidden && version == 1) {
                     uint32_t n = 0;

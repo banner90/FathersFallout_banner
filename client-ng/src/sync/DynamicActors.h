@@ -7,6 +7,7 @@
 #include <cstdint>
 
 namespace RE { class Actor; }
+namespace F4SE { class SerializationInterface; }
 
 // Runtime-created actors (FormID >= 0xFF000000: random encounters, scripted ambushes, leveled
 // spawns created at runtime) have IDs that differ per machine. The game that owns an area
@@ -53,6 +54,16 @@ namespace F4MP::DynamicActors
     bool& SuppressLocalSpawns();   // menu toggle (default on)
     uint32_t MappedCount();
     uint32_t SuppressedCount();
+    // One companion identity record in the existing F4MP co-save. Never serialize
+    // network IDs or engine handles, which are meaningful only in their session.
+    constexpr uint32_t kMirrorRecord = 'MIRR';
+    void CaptureForSave();
+    void OnSave(const F4SE::SerializationInterface* intfc);
+    void OnLoadRecord(const F4SE::SerializationInterface* intfc, uint32_t version, uint32_t length);
+    void OnRevert();
+    void DiscardRestore();
+    bool RestorePending();
+    void FinishRestore();   // game thread, also while offline
     void OnGameLoaded();   // discard pending placement and stale handles without deleting actors
     void Reset();
     // ObjectReference.BlockActivation(true, true): no prompt, E does nothing (copies of other players' things).

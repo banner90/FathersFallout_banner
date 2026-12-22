@@ -187,6 +187,12 @@ void OnRevert() {}
 void OnSave(const F4SE::SerializationInterface*) {}
 void OnLoadRecord(const F4SE::SerializationInterface*,uint32_t,uint32_t) {}
 }
+namespace DynamicActors {
+constexpr uint32_t kMirrorRecord='MIRR';
+void OnRevert() {}
+void OnSave(const F4SE::SerializationInterface*) {}
+void OnLoadRecord(const F4SE::SerializationInterface*,uint32_t,uint32_t) {}
+}
 """ + section("struct PlayerPositionMsg {", "// Packed:", network) + section(
     "struct CoopWorldReqMsg {", "struct CoopDropTakenMsg", network) + section(
     "struct CoopBuildPlacedMsg {", "struct CoopRefActivatedMsg", network) + section(

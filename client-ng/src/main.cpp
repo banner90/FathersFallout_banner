@@ -136,7 +136,7 @@ namespace F4MP
         static void ReportTaskCosts();
     };
     static TaskGate g_gateBodies{ "bodies" }, g_gateCoop{ "coop" }, g_gateNpcSend{ "npc-send" }, g_gateNpcSync{ "npc-sync" },
-        g_gateProbe{ "probe" };
+        g_gateProbe{ "probe" }, g_gateRestoreMirrors{ "restore-mirrors" };
 
     void TaskGate::ReportTaskCosts()
     {
@@ -145,7 +145,7 @@ namespace F4MP
         if (now < s_next) return;
         s_next = now + std::chrono::seconds(60);
         std::string line;
-        for (auto* g : { &g_gateBodies, &g_gateCoop, &g_gateNpcSend, &g_gateNpcSync, &g_gateProbe }) {
+        for (auto* g : { &g_gateBodies, &g_gateCoop, &g_gateNpcSend, &g_gateNpcSync, &g_gateProbe, &g_gateRestoreMirrors }) {
             if (!g->runs) continue;
             line += std::format(" | {} {}x avg {:.2f} ms worst {:.1f}", g->name, g->runs, g->totalMs / g->runs, g->worstMs);
             g->runs = 0;
@@ -1292,6 +1292,16 @@ namespace F4MP
                 F4SE::GetTaskInterface()->AddTask([host]() { StartSteamJoin(host); });
 
             static auto s_lastBridge = steady_clock::now();
+            static auto s_lastRestore = steady_clock::now();
+            if (DynamicActors::RestorePending() && steady_clock::now() - s_lastRestore >= milliseconds(200)) {
+                s_lastRestore = steady_clock::now();
+                g_gateRestoreMirrors.Queue([]() {
+                    if (!DynamicActors::RestorePending()) return;
+                    auto* ui = RE::UI::GetSingleton();
+                    if (!ui || ui->GetMenuOpen("LoadingMenu") || ui->GetMenuOpen("MainMenu")) return;
+                    DynamicActors::FinishRestore();
+                });
+            }
             if (duration_cast<milliseconds>(steady_clock::now() - s_lastBridge).count() >= 500) {
                 s_lastBridge = steady_clock::now();
                 PollConsoleBridge();
@@ -4119,7 +4129,7 @@ namespace F4MP
     static void __stdcall RenderMenu()
     {
         auto& net = Network::NetworkClient::GetInstance();
-        ImGuiMCP::TextDisabled("Coop Relay 0.30.11 (modified, test) [R2]");
+        ImGuiMCP::TextDisabled("Coop Relay 0.30.12 (modified, test)");
         ImGuiMCP::TextDisabled("FathersFallout - Copyright (C) 2026 FatherLamb");
         ImGuiMCP::TextDisabled("F4MP - Copyright (C) 2020 Alin Octavian, Benjamin Kyd. Rework by Jous99.");
         Downed::RenderMenu();
@@ -4356,12 +4366,18 @@ namespace F4MP
 
         if (a_msg->type == F4SE::MessagingInterface::kPreSaveGame) {
             F4MP::CrashLog::NoteSave();
+            DynamicActors::CaptureForSave();
             DespawnBodiesForSave();
         }
 
         // Saves only: a New Game starts in the pre-war intro, and travelling to the host from there
         // would break it. New players join once they've left Vault 111 and saved.
         if (a_msg->type == F4SE::MessagingInterface::kPostLoadGame) {
+            // F4SE passes the boolean load result as the message data itself.
+            if (!a_msg->data) {
+                DynamicActors::DiscardRestore();
+                return;
+            }
             F4MP::CrashLog::Reassert();
             ResetHostTravel();
             for (unsigned slot = 0; slot < F4MP::Explosions::kReplaySlots; ++slot)
@@ -4431,7 +4447,7 @@ F4SE_PLUGIN_LOAD(const F4SE::LoadInterface* a_f4se)
 {
     const bool logReady = F4MP::CrashLog::KeepPreviousLog(a_f4se->GetSaveFolderName());
     F4SE::Init(a_f4se, { .log = logReady, .trampoline = true, .trampolineSize = 2048 });
-    REX::INFO("Coop Relay 0.30.11 (modified, test) [R2]");
+    REX::INFO("Coop Relay 0.30.12 (modified, test)");
     REX::INFO("FathersFallout - Copyright (C) 2026 FatherLamb");
     REX::INFO("F4MP - Copyright (C) 2020 Alin Octavian, Benjamin Kyd. Rework by Jous99. (GPL v3 + NOTICE)");
     REX::INFO("[FathersFallout] plugin loaded (CommonLibF4)");

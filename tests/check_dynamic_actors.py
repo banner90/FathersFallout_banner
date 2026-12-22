@@ -6,6 +6,12 @@ root = Path(__file__).resolve().parents[1] / 'client-ng/src'
 src = (root / 'sync/DynamicActors.cpp').read_text(encoding='utf-8')
 network = (root / 'network/NetworkClient.cpp').read_text(encoding='utf-8')
 header = (root / 'network/NetworkClient.h').read_text(encoding='utf-8')
+main = (root / 'main.cpp').read_text(encoding='utf-8')
+workshop = (root / 'sync/Workshop.cpp').read_text(encoding='utf-8')
+assert 'DynamicActors::CaptureForSave();' in main
+assert main.index("DynamicActors::FinishRestore();") < main.index("static bool s_sentAppearance = false;")
+assert 'DynamicActors::OnSave(a_intfc);' in workshop and 'DynamicActors::OnRevert();' in workshop
+assert 'DynamicActors::OnLoadRecord(a_intfc, version, length);' in workshop
 state = header[header.index('constexpr uint8_t kNpcWeaponDrawn'):header.index('\n};', header.index('struct NpcStateMsg {'))+3]
 lookup = network[network.index('bool NetworkClient::TryGetRemoteNpc('):
                  network.index('std::unordered_map<uint64_t, NpcStateMsg> NetworkClient::GetRemoteNpcs()')]
@@ -18,12 +24,16 @@ def section(start, stop):
 
 cpp = r"""
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -84,9 +94,11 @@ struct Actor : TESForm, std::enable_shared_from_this<Actor> {
     void StopCombat() {touched=true;}
     void SetPosition(NiPoint3 p,bool) {pos=p;touched=true;}
     void SetHeading(float) {touched=true;}
-    NiPoint3 GetPosition() {return {};}
+    NiPoint3 GetPosition() {return pos;}
     float GetHeading() {return 0;}
-    Actor* GetLinkedRef(BGSKeyword*) {return nullptr;}
+    bool workshop=false;
+    uint32_t space=60;
+    Actor* GetLinkedRef(BGSKeyword*) {return workshop ? this : nullptr;}
     bool companion=false;
     bool IsInFaction(TESFaction*) {return companion;}
 };
@@ -101,6 +113,7 @@ namespace Explosions {bool loading=false; bool Transitioning(){return loading;}}
 namespace Authority {
 bool ours=true;
 uint32_t LocalSpace(){return 60;}
+uint32_t SpaceOf(RE::Actor* a){return a->space;}
 bool IOwnArea(RE::Actor*) {return ours;}
 bool HostAreaKnown() {return true;}
 }
@@ -126,6 +139,28 @@ struct NetworkClient {
 }
 uint32_t GetPlayerIdForBody(uint32_t) {return 0;}
 constexpr uint32_t kRuntimeIdStart=0xff000000;
+constexpr uint32_t kMirrorRecord='MIRR';
+namespace F4SE {
+struct SerializationInterface {
+    mutable std::vector<unsigned char> bytes;
+    bool WriteRecord(uint32_t type,uint32_t version,const void* data,uint32_t length) const {
+        assert(type==kMirrorRecord && version==1);
+        bytes.resize(length);
+        std::memcpy(bytes.data(),data,length);
+        return true;
+    }
+    uint32_t ReadRecordData(void* data,uint32_t length) const {
+        if(length>bytes.size())return 0;
+        std::memcpy(data,bytes.data(),length);
+        return length;
+    }
+    uint32_t missing=0;
+    std::optional<uint32_t> ResolveFormID(uint32_t id) const {
+        if(id==missing)return std::nullopt;
+        return id;
+    }
+};
+}
 RE::Actor* Player() {static RE::Actor player(0x14,nullptr);return &player;}
 std::vector<RE::Actor*> nearby;
 template<class F> void ForEachRuntimeActor(float,F fn) {for(auto* a:nearby) fn(a);}
@@ -136,7 +171,7 @@ RE::Actor* Resolve(uint32_t, uint32_t);
 """ + section('using Clock =', 'RE::PlayerCharacter* Player()') + r"""
 """ + section('float Dist2(', 'template <class F>') + section(
     'uint32_t SpawnFormFor(', 'bool BlockActivation(') + section(
-    'void RemoveLocal(', '\n    }\n\n    void HostAnnounce(') + section(
+    'bool ValidRow(', '\n    }\n\n    void HostAnnounce(') + section(
     'void HostAnnounce(', 'void BlockActivationOf(') + src[src.index(
     'RE::Actor* ResolveNpc('):].rsplit('\n}', 1)[0] + r"""
 int main() {
@@ -147,6 +182,7 @@ int main() {
     // Area suppression must leave a legitimate runtime follower alone even
     // when another game runs that area. A normal unclaimed encounter is hidden.
     RE::TESFaction faction(0x23c01);
+    RE::BGSKeyword workshopItem(0x54ba6);
     auto custom=std::make_shared<RE::Actor>(local+4,&expected);
     auto extraNpc=std::make_shared<RE::Actor>(local+5,&expected);
     custom->companion=true;
@@ -323,6 +359,9 @@ int main() {
     // encounter. Block only the actual mapped companion and retry a failed call.
     auto follower=place();
     assert(!IsCompanionKey(owner,remote));
+    F4SE::SerializationInterface unconfirmed;
+    CaptureForSave(); OnSave(&unconfirmed);
+    assert(unconfirmed.bytes.empty());
     ConfirmCompanion(owner,remote,localMod.get());
     ConfirmCompanion(owner+1,remote,follower.get());
     assert(blocks==1 && !IsCompanionKey(owner,remote));
@@ -352,6 +391,9 @@ int main() {
     assert(!IsCompanionKey(owner,remote) && blocks==3);
     ConfirmCompanion(owner,remote,ordinary.get());
     assert(IsCompanionKey(owner,remote) && blocks==4);
+    F4SE::SerializationInterface runtimeSave;
+    CaptureForSave();OnSave(&runtimeSave);
+    assert(runtimeSave.bytes.size()==sizeof(MirrorRow));
     Reset();
     assert(!IsCompanionKey(owner,remote));
 
@@ -369,6 +411,87 @@ int main() {
     RE::Entry* extra=&donor;
     list.scriptAddedLists=&extra; list.scriptListCount=1;
     assert(MatchesSpawn(&candidate,&list));
+    // The save contains one verified remote Hancock, the original, and a
+    // same-base runtime actor of unknown origin. Only the verified one may be hidden.
+    OnRevert();
+    RE::TESNPC hancock(0x22613);
+    auto real=std::make_shared<RE::Actor>(0x22615,&hancock);
+    auto legacy=std::make_shared<RE::Actor>(0xff0024ef,&hancock);
+    constexpr uint32_t savedId=0xff0062c9;
+    OnAnnounce(142,real->id,hancock.id,10,20,30,0);
+    nearby={legacy.get()};ClientTick();assert(g_inFlight);
+    auto live=std::make_shared<RE::Actor>(savedId,&hancock);
+    live->space=0; // companion confirmation before the parent cell has attached
+    nearby.push_back(live.get());g_flight.at-=1s;ClientTick();
+    assert(Resolve(142,real->id)==live.get());
+    nearby.clear();
+    F4SE::SerializationInterface file;
+    CaptureForSave();OnSave(&file);assert(file.bytes.empty());
+    live->space=60;
+    Explosions::loading=true;
+    CaptureForSave();OnSave(&file);
+    assert(file.bytes.size()==sizeof(MirrorRow) && !live->disabled && !live->deleted);
+    Explosions::loading=false;
+    DiscardRestore(); // a failed load before revert keeps the live network route
+    assert(Resolve(142,real->id)==live.get());
+    OnRevert();
+    assert(!live->disabled && !live->deleted && !Resolve(142,real->id));
+    auto restore=[&](){
+        OnLoadRecord(&file,1,uint32_t(file.bytes.size()));
+        assert(!RestorePending());
+        OnGameLoaded();
+    };
+    auto same=[&](){
+        auto a=std::make_shared<RE::Actor>(savedId,&hancock);
+        a->pos={10,20,30};
+        return a;
+    };
+    auto saved=same();
+    restore();
+    assert(RestorePending() && IsMirrorCopy(savedId) && !saved->touched);
+    Network::sent.clear();
+    HostAnnounce(saved.get());AnnounceCompanion(saved.get());
+    assert(Network::sent.empty());
+    Reset(); // a network disconnect must not lose the save's ownership proof
+    FinishRestore();
+    assert(!RestorePending() && saved->disabled && !saved->deleted && IsMirrorCopy(savedId));
+    assert(!legacy->touched && !real->touched && !IsMirrorCopy(legacy->id));
+    F4SE::SerializationInterface again;
+    CaptureForSave();OnSave(&again);
+    assert(again.bytes==file.bytes);
+    // A load without a matching co-save must not inherit identity from the previous load.
+    OnRevert();auto oldSave=same();OnGameLoaded();FinishRestore();
+    assert(!oldSave->touched && !IsMirrorCopy(savedId));
+    for(int bad=0;bad<11;++bad) {
+        OnRevert();
+        auto a=same();
+        auto broken=file;
+        if(bad==0)a->base=&other;
+        if(bad==1)a->space=12;
+        if(bad==2)a->pos.x+=256;
+        if(bad==3)a->companion=true;
+        if(bad==4)a->workshop=true;
+        if(bad==5)broken.missing=hancock.id;
+        if(bad==6)broken.bytes.pop_back();
+        if(bad==7)broken.bytes.insert(broken.bytes.end(),file.bytes.begin(),file.bytes.end());
+        if(bad==8)std::memcpy(broken.bytes.data(),&real->id,4);
+        if(bad==9)broken.bytes.clear();
+        OnLoadRecord(&broken,bad==10?2:1,bad==9?sizeof(MirrorRow):uint32_t(broken.bytes.size()));
+        OnGameLoaded();FinishRestore();
+        assert(!a->touched && !IsMirrorCopy(savedId) && !real->touched);
+    }
+    OnRevert();
+    auto first=same();restore();
+    auto reused=same();FinishRestore();
+    assert(!first->touched && !reused->touched && !IsMirrorCopy(savedId));
+    OnRevert();restore();reused->companion=true;FinishRestore();
+    assert(!reused->touched && !IsMirrorCopy(savedId) && IsOurCompanion(reused.get()));
+    OnRevert();reused->companion=false;restore();OnRevert();FinishRestore();
+    assert(!reused->touched && !IsMirrorCopy(savedId));
+    RE::TESForm::forms.erase(savedId);
+    restore();auto allocatedLater=same();FinishRestore();
+    assert(!allocatedLater->touched && !IsMirrorCopy(savedId));
+    puts("PASS companion co-save, offline restore, no retransmission, old saves, changed cells, reused IDs and invalid records");
     puts("PASS dynamic copy identity, no dead spawns, retained corpses, expiry, no echo, activation, reset, load and placement filters");
 }
 """

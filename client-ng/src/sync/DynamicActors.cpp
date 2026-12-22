@@ -11,9 +11,12 @@
 #include "network/NetworkClient.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <deque>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -65,6 +68,26 @@ namespace F4MP::DynamicActors
         // Remember origin separately from control. A copy can remain in the cell after
         // its route expires, even after MarkAsDeleted or a transient form lookup failure.
         std::unordered_map<uint32_t, RE::ObjectRefHandle> g_copyOrigins;
+        // The save may contain a copy even after its route was retired. Only a
+        // confirmed companion may acquire a save record, never a random encounter.
+        struct MirrorRow
+        {
+            uint32_t fid, base, space;
+            float x, y, z;
+        };
+        static_assert(sizeof(MirrorRow) == 24);
+        constexpr uint32_t kMaxMirrors = 512;
+        struct CompanionOrigin
+        {
+            RE::ObjectRefHandle handle;
+            MirrorRow row;
+        };
+        std::unordered_map<uint32_t, CompanionOrigin> g_companions;
+        std::vector<MirrorRow> g_toSave, g_fromSave;
+        std::mutex g_saveLock;
+        bool g_recordSeen = false;
+        std::vector<CompanionOrigin> g_toHide;
+        std::atomic<bool> g_restorePending{ false };
         std::unordered_set<uint64_t> g_companionKeys;   // (owner, owner's FormID) announced as a companion
         bool g_suppress = true;
 
@@ -130,6 +153,7 @@ namespace F4MP::DynamicActors
             });
             auto gone = [](const auto& item) { return !CurrentActor(item.first, item.second); };
             std::erase_if(g_copyOrigins, [](const auto& item) { return !item.second.get(); });
+            std::erase_if(g_companions, [](const auto& item) { return !item.second.handle.get(); });
             std::erase_if(g_suppressed, gone);
         }
 
@@ -294,9 +318,49 @@ namespace F4MP::DynamicActors
             return vm->DispatchMethodCall(handle, "ObjectReference", "BlockActivation", nullptr, true, true);
         }
 
+        bool ValidRow(const MirrorRow& row)
+        {
+            return row.fid > kRuntimeIdStart && row.fid < 0xFFF00000 &&
+                row.base && row.base < kRuntimeIdStart && row.space && row.space < kRuntimeIdStart &&
+                std::isfinite(row.x) && std::isfinite(row.y) && std::isfinite(row.z);
+        }
+
+        uint32_t DirectBase(RE::Actor* actor)
+        {
+            auto* obj = actor->GetObjectReference();
+            auto* npc = obj ? obj->As<RE::TESNPC>() : nullptr;
+            return npc ? npc->GetFormID() : 0;
+        }
+
+        MirrorRow Describe(RE::Actor* actor)
+        {
+            const auto pos = actor->GetPosition();
+            return { actor->GetFormID(), DirectBase(actor), Authority::SpaceOf(actor), pos.x, pos.y, pos.z };
+        }
+
+        bool CanRestore(RE::Actor* actor, const MirrorRow& row)
+        {
+            // ResolveFormID passes FF numbers through, even when the object was
+            // replaced. Require the saved direct base and placement too. Never
+            // infer ownership from a face, template, or a nearby similar NPC.
+            if (!actor || actor == Player() || actor->IsDeleted() || actor->GetFormID() != row.fid ||
+                DirectBase(actor) != row.base || Authority::SpaceOf(actor) != row.space ||
+                GetPlayerIdForBody(row.fid) || g_mappedLocal.contains(row.fid) ||
+                g_lastAnnounced.contains(row.fid)) return false;
+            auto* faction = CompanionFaction();
+            auto* workshop = Lookup<RE::BGSKeyword>(0x00054BA6);
+            if (!faction || !workshop || actor->IsInFaction(faction) || actor->GetLinkedRef(workshop)) return false;
+            return Dist2(actor->GetPosition(), { row.x, row.y, row.z }) <= 64.0f * 64.0f;
+        }
+
         void RemoveLocal(const LocalCopy& copy)
         {
             if (auto* ref = CurrentActor(copy.fid, copy.handle)) {
+                if (auto it = g_companions.find(copy.fid); it != g_companions.end() &&
+                    it->second.handle.get().get() == ref) {
+                    const auto row = Describe(ref);
+                    if (ValidRow(row) && row.base == it->second.row.base) it->second.row = row;
+                }
                 if (copy.companion)
                     REX::INFO("[Dynamic] retiring companion copy {:#x}, retaining its origin until the handle expires", copy.fid);
                 ref->Disable();
@@ -417,10 +481,18 @@ namespace F4MP::DynamicActors
         auto it = g_map.find(key);
         if (!copy || it == g_map.end()) return;
         auto& local = it->second;
-        if (local.blockQueued || Clock::now() < local.retryBlockAfter || CurrentActor(local.fid, local.handle) != copy) return;
+        if (CurrentActor(local.fid, local.handle) != copy) return;
         if (!local.companion && ownerRefId >= kRuntimeIdStart)
             REX::INFO("[Dynamic] confirmed player {} runtime companion {:#x} -> local {:#x}", ownerId, ownerRefId, local.fid);
         local.companion = true;
+        // The parent cell may not have attached yet. Keep the verified handle
+        // and direct base even if BlockActivation succeeds before placement does.
+        const auto known = g_companions.find(local.fid);
+        if (known == g_companions.end() || known->second.handle.get().get() != copy) {
+            const auto row = Describe(copy);
+            if (row.base && row.base < kRuntimeIdStart) g_companions[local.fid] = { local.handle, row };
+        }
+        if (local.blockQueued || Clock::now() < local.retryBlockAfter) return;
         local.blockQueued = BlockActivation(copy);
         if (!local.blockQueued) local.retryBlockAfter = Clock::now() + std::chrono::seconds(1);
     }
@@ -565,6 +637,115 @@ namespace F4MP::DynamicActors
     uint32_t MappedCount() { return static_cast<uint32_t>(g_map.size()); }
     uint32_t SuppressedCount() { return static_cast<uint32_t>(g_suppressed.size()); }
 
+    void CaptureForSave()
+    {
+        // Pre-save is read-only, including fast travel autosaves. Disabling or
+        // deleting an actor while its cell is unloading can crash the save.
+        std::vector<MirrorRow> rows;
+        for (const auto& [fid, origin] : g_companions) {
+            if (rows.size() >= kMaxMirrors) break;
+            auto ref = origin.handle.get();
+            if (!ref || ref->GetFormID() != fid || !WasCopy(fid, ref.get())) continue;
+            auto* current = Lookup<RE::Actor>(fid);
+            if (current && current != ref.get()) continue;
+            auto row = origin.row;
+            if (current && !current->IsDeleted() && !current->IsDisabled()) {
+                const auto observed = Describe(current);
+                if (observed.base != row.base) continue;
+                if (ValidRow(observed)) row = observed;
+            }
+            if (ValidRow(row)) rows.push_back(row);
+        }
+        std::lock_guard lock(g_saveLock);
+        g_toSave.swap(rows);
+    }
+
+    void OnSave(const F4SE::SerializationInterface* intfc)
+    {
+        std::vector<MirrorRow> rows;
+        {
+            std::lock_guard lock(g_saveLock);
+            rows.swap(g_toSave);
+        }
+        if (rows.empty()) return;
+        const auto bytes = static_cast<uint32_t>(rows.size() * sizeof(MirrorRow));
+        if (intfc->WriteRecord(kMirrorRecord, 1, rows.data(), bytes))
+            REX::INFO("[MirrorSave] saved {} companion identities", rows.size());
+        else
+            REX::WARN("[MirrorSave] failed to save companion identities");
+    }
+
+    void OnLoadRecord(const F4SE::SerializationInterface* intfc, uint32_t version, uint32_t length)
+    {
+        // Validate a complete record before accepting any rows. No game objects
+        // are resolved or modified in the serialization callback.
+        g_fromSave.clear();
+        if (g_recordSeen) return;
+        g_recordSeen = true;
+        if (version != 1 || !length || length % sizeof(MirrorRow) || length > kMaxMirrors * sizeof(MirrorRow)) return;
+        std::vector<MirrorRow> rows(length / sizeof(MirrorRow));
+        if (intfc->ReadRecordData(rows.data(), length) != length) return;
+        std::unordered_set<uint32_t> seen;
+        for (auto& row : rows) {
+            if (!ValidRow(row) || !seen.insert(row.fid).second) return;
+            row.fid = intfc->ResolveFormID(row.fid).value_or(0);
+            row.base = intfc->ResolveFormID(row.base).value_or(0);
+            row.space = intfc->ResolveFormID(row.space).value_or(0);
+        }
+        std::erase_if(rows, [](const MirrorRow& row) { return !ValidRow(row); });
+        g_fromSave.swap(rows);
+    }
+
+    void DiscardRestore()
+    {
+        g_restorePending = false;
+        g_toHide.clear();
+        g_fromSave.clear();
+        g_recordSeen = false;
+    }
+
+    void OnRevert()
+    {
+        // This runs even if the new save lacks a co-save. Do not call Reset()
+        // here: its world edits belong only to a live network disconnect.
+        DiscardRestore();
+        g_companions.clear();
+        g_copyOrigins.clear();
+        g_map.clear();
+        g_mappedLocal.clear();
+        g_announced.clear();
+        g_lastAnnounced.clear();
+        g_companionKeys.clear();
+        g_suppressed.clear();
+        g_inFlight = false;
+        g_flight = {};
+        std::lock_guard lock(g_saveLock);
+        g_toSave.clear();
+    }
+
+    bool RestorePending() { return g_restorePending.load(); }
+
+    void FinishRestore()
+    {
+        if (!g_restorePending.exchange(false)) return;
+        for (const auto& origin : g_toHide) {
+            const auto& row = origin.row;
+            auto* actor = CurrentActor(row.fid, origin.handle);
+            if (!actor || !WasCopy(row.fid, actor)) continue;
+            if (!CanRestore(actor, row)) {
+                g_copyOrigins.erase(row.fid);
+                g_companions.erase(row.fid);
+                REX::WARN("[MirrorSave] skipped changed actor {:#x}", row.fid);
+                continue;
+            }
+            if (!actor->IsDisabled()) {
+                actor->Disable();
+                REX::INFO("[MirrorSave] disabled saved companion copy {:#x} (base {:#x})", row.fid, row.base);
+            }
+        }
+        g_toHide.clear();
+    }
+
     void OnGameLoaded()
     {
         // No placement started in the previous world may claim an actor from the new save.
@@ -577,6 +758,21 @@ namespace F4MP::DynamicActors
             g_companionKeys.erase(item.first);
             return true;
         });
+        // Bind once, before reconnect. Never wait for a future FF allocation to
+        // fill an absent record. Block re-announcement before the first NPC tick.
+        for (const auto& row : g_fromSave) {
+            auto* actor = Lookup<RE::Actor>(row.fid);
+            if (!CanRestore(actor, row)) continue;
+            auto handle = actor->GetHandle();
+            if (CurrentActor(row.fid, handle) != actor) continue;
+            g_copyOrigins[row.fid] = handle;
+            g_companions[row.fid] = { handle, row };
+            g_toHide.push_back({ handle, row });
+        }
+        if (!g_fromSave.empty())
+            REX::INFO("[MirrorSave] verified {} of {} saved companion identities", g_toHide.size(), g_fromSave.size());
+        g_fromSave.clear();
+        g_restorePending = !g_toHide.empty();
     }
 
     void Reset()

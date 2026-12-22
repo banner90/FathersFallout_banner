@@ -101,8 +101,8 @@ jobs:
             $dest = if ($file.EndsWith('.dll')) { '../dist/client' } else { '../dist/symbols' }
             Copy-Item -LiteralPath $match[0].FullName -Destination $dest
           }
-      - name: Verify and package the 0.30.11 R2 test client
-        if: github.ref == 'refs/heads/release/coop-relay-test-0.30.11'
+      - name: Verify and package the 0.30.12 test client
+        if: github.ref == 'refs/heads/release/coop-relay-test-0.30.12'
         shell: pwsh
         run: |
           $dll = 'dist/client/F4MPClient.dll'
@@ -112,7 +112,8 @@ jobs:
               [BitConverter]::ToUInt16($data, $pe + 4) -ne 0x8664 -or
               !([BitConverter]::ToUInt16($data, $pe + 22) -band 0x2000)) { throw 'Expected x64 DLL' }
           $strings = [Text.Encoding]::ASCII.GetString($data)
-          foreach ($mark in 'F4SEPlugin_Load','F4SEPlugin_Version','Coop Relay 0.30.11 (modified, test) [R2]','blocked removal burst','local power armor activation',
+          foreach ($mark in 'F4SEPlugin_Load','F4SEPlugin_Version','Coop Relay 0.30.12 (modified, test)','blocked removal burst','local power armor activation',
+              '[MirrorSave]',
               'pickup request','before {} after {} confirmed',
               'DLC04GZBattlezone','DLC04GZMainQuest','[Coop] skipped unconfirmed drop',
               'DLC03MQ06_WindFarmHandling','[QuestSync] paused','[QuestSync] resumed','[QuestSync] waiting for perk message',
@@ -127,16 +128,18 @@ jobs:
           $credits = (Get-Content -Raw -LiteralPath NOTICE) -split "CREDITS\r?\n-+\r?\n", 2
           if ($credits.Count -ne 2) { throw 'Missing credits' }
           @"
-          Coop Relay 0.30.11 (modified, test) [R2] | Windows x64
+          Coop Relay 0.30.12 (modified, test) | Windows x64
           Unofficial test client by banner90 for Update 30
 
           请使用问题发生前的独立测试存档。旧档丢失的建筑和已删除的机架不会自动恢复。
           退出游戏和启动器。备份原 DLL、.fos 及同名 .f4se，保留原有依赖和 INI。
           所有测试玩家把 F4MPClient.dll 同时替换到启动器的 mod 目录和游戏的 Data\F4SE\Plugins 目录。
-          如配置了 PluginsDir，请以自定义目录为准。进入游戏按 F1 确认 0.30.11 后带有 [R2]。
+          如配置了 PluginsDir，请以自定义目录为准。进入游戏按 F1 确认 0.30.12。
           无需先装旧版客户端补丁。独立服务器沿用 0.30.1。回退时恢复两份 DLL 和配对存档。
 
           同一局请使用同一个测试包。普通箱子的战利品由全队共享。
+          让队友带一名随从靠近，记下该随从的人数和能对话的对象。另存新档，保留配对的 .fos 和同名 .f4se。
+          退出游戏后重新加载该档，先单人查看，再与队友重连，检查是否多出副本，并核对 [MirrorSave] 和 [Dynamic] 日志。
           核子世界的银河区主任务和罗伯可战斗区任务需各自推进。远港和本篇中部分强制转场阶段不再远程重放，后续阶段仍可能推进。
           首次跟随房主时，等传送和读图结束。若出现能力奖励弹窗，等 10 秒再确认，观察画面能否恢复，核对 [QuestSync] 暂停和恢复记录。
           用独立存档开启 Quests 和加入时追赶进度，在黑根堡重连并观察追赶完成后能否正常游玩。
@@ -165,7 +168,7 @@ jobs:
           "F4MPClient.dll SHA-256 $hash" >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ github.ref == 'refs/heads/release/coop-relay-test-0.30.11' && 'CoopRelay-0.30.11-test-client-win64-r2' || 'client' }}
+          name: ${{ github.ref == 'refs/heads/release/coop-relay-test-0.30.12' && 'CoopRelay-0.30.12-test-client-win64' || 'client' }}
           path: dist/client
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
@@ -188,7 +191,8 @@ jobs:
       github.ref != 'refs/heads/release/coop-relay-test-0.30.8' &&
       github.ref != 'refs/heads/release/coop-relay-test-0.30.9' &&
       github.ref != 'refs/heads/release/coop-relay-test-0.30.10' &&
-      github.ref != 'refs/heads/release/coop-relay-test-0.30.11'
+      github.ref != 'refs/heads/release/coop-relay-test-0.30.11' &&
+      github.ref != 'refs/heads/release/coop-relay-test-0.30.12'
     runs-on: windows-2022
     timeout-minutes: 65
     steps:

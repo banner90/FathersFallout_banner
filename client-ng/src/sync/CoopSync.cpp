@@ -1721,6 +1721,7 @@ namespace F4MP::Coop
             uint64_t session = 0;
             uint32_t host = 0;
             bool enabled = false;
+            unsigned relaySkips = 0, otherSkips = 0;
             Clock::time_point joined{}, lastTick{}, resumeAfter{}, requestedAt{}, lastReply{};
             const char* hold = nullptr;
         };
@@ -1931,12 +1932,35 @@ namespace F4MP::Coop
             return false;
         }
 
+        // The Molecular Level: 500 creates the input layer, 1000 starts a delayed white
+        // fade, and 1050 clears it. Replaying them in one batch can clear the screen first.
+        // Keep the intervening stages local too: advancing past 500 can skip entry, 1200
+        // needs that layer, and 2000 destroys the local relay and disables both doors.
+        // Faction fragments 1400/1500 call MQ206 500/1000 even without a direct packet.
+        bool IsLocalRelayStage(const char* id, uint16_t stage)
+        {
+            if (!id || !*id) return false;
+            switch (stage) {
+            case 500: case 600: case 700: case 1000: case 1050: case 1200: case 2000:
+                return _stricmp(id, "MQ206") == 0;
+            case 1400: case 1500:
+                return _stricmp(id, "MQ206BoS") == 0 || _stricmp(id, "MQ206Min") == 0 || _stricmp(id, "MQ206RR") == 0;
+            case 1450:
+                return _stricmp(id, "MQ206Min") == 0;
+            case 1475:
+                return _stricmp(id, "MQ206Min") == 0 || _stricmp(id, "MQ206RR") == 0;
+            default:
+                return false;
+            }
+        }
+
         // These vanilla fragments run a cutscene on the local player. Some hide the screen
         // and then call Utility.Wait (which cannot finish under a modal menu) before moving
         // the player and releasing input. Leave the actual interaction to each player's game.
         bool IsLocalTransitionStage(const char* id, uint16_t stage)
         {
             if (!id || !*id) return false;
+            if (IsLocalRelayStage(id, stage)) return true;
             if (_stricmp(id, "DLC03MQ06_WindFarmHandling") == 0) return stage == 5;
             if (_stricmp(id, "DLC03MQ05") == 0 || _stricmp(id, "DLC03MQ06a") == 0) return stage == 200;
             if (_stricmp(id, "MS07b") == 0) return stage == 35 || stage == 37;
@@ -2151,10 +2175,11 @@ namespace F4MP::Coop
             // Older peers can send these in both live updates and join snapshots.
             // Reject before native SetStage, console fallback, or marking the stage done.
             const char* id = q->formEditorID.c_str();
+            const char* source = m.isRequest ? "request" : (m.isSnapshot ? "snapshot" : "live");
             if (IsLocalQuestStage(id, m.stage)) {
-                static unsigned skipped = 0;
+                auto& skipped = IsLocalRelayStage(id, m.stage) ? g_questRun.relaySkips : g_questRun.otherSkips;
                 if (skipped++ < 30)
-                    REX::INFO("[QuestSync] local stage {} {} ignored from player {}", id, m.stage, m.senderId);
+                    REX::INFO("[QuestSync] local stage {} {} ignored from player {} ({})", id, m.stage, m.senderId, source);
                 return false;
             }
             if (q->currentStage == m.stage) return false;
@@ -2194,8 +2219,8 @@ namespace F4MP::Coop
             g_pendingQuestCheck.push_back({ m.questFormId, m.stage, Clock::now() });
             g_stats.questStagesApplied++;
             g_stats.applied++;
-            REX::INFO("[Coop] quest {:#x} ({}) stage {} -> {} via {} (native {}, from player {}{})", m.questFormId, q->formEditorID.c_str(), before, m.stage, how,
-                ok, m.senderId, m.isRequest ? ", request" : "");
+            REX::INFO("[Coop] quest {:#x} ({}) stage {} -> {} via {} (native {}, from player {}, {})", m.questFormId, q->formEditorID.c_str(), before, m.stage, how,
+                ok, m.senderId, source);
             return true;
         }
 
@@ -2231,6 +2256,8 @@ namespace F4MP::Coop
                 }
                 if (!IsLocalQuestStage(q->formEditorID.c_str(), q->currentStage))
                     g_snapshotOut.emplace_back(q->GetFormID(), q->currentStage);
+                else if (IsLocalRelayStage(q->formEditorID.c_str(), q->currentStage))
+                    REX::INFO("[QuestSync] host kept {} stage {} local during snapshot", q->formEditorID.c_str(), q->currentStage);
                 if (g_snapshotOut.size() != before) ++n;
             }
             REX::INFO("[Coop] host: sent quest snapshot ({} quests, {} earlier stages)", n, earlier);

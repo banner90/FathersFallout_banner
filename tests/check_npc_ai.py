@@ -251,7 +251,7 @@ struct CoopQuestSnapshotReqMsg{};
 void Send(MessageType,CoopQuestSnapshotReqMsg){}
 int sent=0,forwarded=0;
 bool SendQuestStage(unsigned,uint16_t stage,bool,bool){if(!stage)++sent;else ++forwarded;return true;}
-''' + block(coop,'bool IsLocalCompanionStage(')+block(coop,'bool IsLocalTransitionStage(')+block(coop,'bool IsLocalQuestStage(')+block(coop,'void PollQuests()')+block(coop[coop.rindex('bool ApplyQuestStage('):],'bool ApplyQuestStage(')+r'''
+''' + block(coop,'bool IsLocalCompanionStage(')+block(coop,'bool IsLocalRelayStage(')+block(coop,'bool IsLocalTransitionStage(')+block(coop,'bool IsLocalQuestStage(')+block(coop,'void PollQuests()')+block(coop[coop.rindex('bool ApplyQuestStage('):],'bool ApplyQuestStage(')+r'''
 bool receive(uint16_t current,uint16_t incoming){
     hostFlag=false;
     RE::TESQuest q{42,current};

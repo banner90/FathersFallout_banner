@@ -241,6 +241,36 @@ int main(){
     tick();
     assert(other.currentStage==1000);
 
+    // The old host's snapshot reached 2000 and then ran the Railroad fragments
+    // which trigger the same input lock and delayed fade a second time.
+    RE::TESQuest relay{0x901,"MQ206",0,{}};
+    RE::TESQuest railroad{0x902,"MQ206RR",0,{}};
+    auto& quests=RE::TESDataHandler::GetSingleton()->list;
+    quests.insert(quests.end(),{&relay,&railroad});
+    const std::vector<uint16_t> relayStages{350,375,500,600,700,1000,1050,1200,2000};
+    const std::vector<uint16_t> railroadStages{1000,1050,1100,1200,1300,1400,1475,1500};
+    const auto beforeRelay=RE::nativeCalls;
+    for(auto stage:relayStages) OnQuestStage({126,relay.id,stage,0,1});
+    for(auto stage:railroadStages) OnQuestStage({126,railroad.id,stage,0,1});
+    tick(2);
+    assert(relay.currentStage==375 && railroad.currentStage==1300 && g_questBacklog.empty());
+    assert(RE::nativeCalls==beforeRelay+7 && !RE::consoleCalls);
+    for(auto st:relayStages) assert(StageDone(relay.id,st)==(st<500));
+    for(auto st:railroadStages) assert(StageDone(railroad.id,st)==(st<1400));
+    // A host who actually used the relay still shares earlier progress.
+    assert(relay.SetStage(1000) && relay.SetStage(1050));
+    relay.done=relayStages;relay.currentStage=2000;
+    railroad.done=railroadStages;railroad.currentStage=1500;
+    packets.clear();host=true;OnQuestSnapshotRequest();DrainSnapshotOut();host=false;
+    std::vector<uint16_t> sentRelay,sentRailroad;
+    for(const auto& p:packets){
+        if(p.questFormId==relay.id) sentRelay.push_back(p.stage);
+        if(p.questFormId==railroad.id) sentRailroad.push_back(p.stage);
+    }
+    assert((sentRelay==std::vector<uint16_t>{350,375}));
+    assert((sentRailroad==std::vector<uint16_t>{1000,1050,1100,1200,1300}));
+    packets.clear();
+
     // No snapshot during the initial trip or on the first frame after a long loading stall.
     ResetQuestSync(); RefreshQuestContext(); PollQuests();
     travel=true; tick(150); assert(requests==1);
@@ -297,17 +327,25 @@ int main(){
 
     // Skip only the fragments that take over the local screen/controls or trigger a nuke.
     for(const auto& [id,stage]:std::vector<std::pair<const char*,uint16_t>>{
+          {"MQ206",500},{"MQ206",600},{"MQ206",700},{"MQ206",1000},{"mq206",1050},{"MQ206",1200},{"MQ206",2000},
+          {"MQ206BoS",1400},{"mq206BOS",1500},{"MQ206Min",1400},{"MQ206Min",1450},{"MQ206Min",1475},
+          {"MQ206Min",1500},{"MQ206RR",1400},{"mq206rr",1475},{"MQ206RR",1500},
           {"DLC03MQ05",200},{"dlc03mq06A",200},{"MS07b",35},{"ms07B",37},
           {"DLC03MQ06_NukeHandling",100},{"DLC03MQ06_NukeHandling",150},
           {"DLC03MQ06_WindFarmHandling",5}}) {
         RE::TESQuest test{0xb000344,id,0,{},false};list.push_back(&test);
         unsigned before=RE::nativeCalls;
         OnQuestStage({126,test.id,stage,0,0});tick();
+        host=true;OnQuestStage({84,test.id,stage,1,0});tick();host=false;
         assert(!SendQuestStage(test.id,stage,false,true));
         assert(!SendQuestStage(test.id,stage,true,false));
         assert(!RE::consoleCalls && RE::nativeCalls==before);
         list.pop_back();
     }
+    assert(!IsLocalQuestStage("MQ206Other",1000) && !IsLocalQuestStage("MQ206Other",1050));
+    assert(!IsLocalQuestStage("MQ206",400) && !IsLocalQuestStage("MQ206RR",1300));
+    assert(!IsLocalQuestStage("MQ206Min",1350) && !IsLocalQuestStage("MQ206BoS",1375));
+    assert(!IsLocalQuestStage("MQ206RR",1450) && !IsLocalQuestStage("MQ206BoS",1475));
     assert(!IsLocalQuestStage("MS07b",40) && !IsLocalQuestStage("DLC03MQ05",1000));
     assert(!IsLocalQuestStage("DLC03MQ06",255) && !IsLocalQuestStage("DLC03MQ06_WindFarmHandling",10));
     assert(!IsLocalQuestStage("DLC03MQ06_WindFarmHandlingOther",5));
@@ -343,7 +381,7 @@ int main(){
     assert(g_questBacklog.empty());
     OnQuestStage({Authority::owner,story.id,99,0,0});
     tick();assert(story.currentStage==99);
-    std::puts("Companion, Battlezone, travel, Far Harbor, modal and quest session checks passed");
+    std::puts("Companion, Battlezone, MQ206, travel, Far Harbor, modal and quest session checks passed");
 }
 """
 run_check(cpp, "companion-quests-")

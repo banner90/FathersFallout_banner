@@ -3874,6 +3874,28 @@ namespace F4MP
     };
     static LooksMenuWatcher g_looksWatcher;
 
+    // Load once, before any save, Steam invite or manual connection can start quest replay.
+    static void LoadQuestSettings()
+    {
+        const auto ini = IniPath();
+        auto& cs = Coop::GetSettings();
+        cs.quests = GetPrivateProfileIntA("Sync", "Quests", 1, ini.c_str()) != 0;
+        cs.questCatchUp = GetPrivateProfileIntA("Sync", "QuestCatchUp", 1, ini.c_str()) != 0;
+        REX::INFO("[QuestSync] settings loaded: Quests={} QuestCatchUp={}", cs.quests, cs.questCatchUp);
+    }
+
+    static void SaveQuestSetting(const char* key, bool enabled)
+    {
+        const auto ini = IniPath();
+        if (!WritePrivateProfileStringA("Sync", key, enabled ? "1" : "0", ini.c_str()) ||
+            GetPrivateProfileIntA("Sync", key, 2, ini.c_str()) != (enabled ? 1u : 0u)) {
+            REX::WARN("[QuestSync] could not save {}={} in FathersFallout.ini", key, enabled);
+            Notify(std::string("Coop Relay: ") + key + " changed for this session only. Check FathersFallout.ini.");
+            return;
+        }
+        REX::INFO("[QuestSync] saved {}={}", key, enabled);
+    }
+
     // Remember connection choices in FathersFallout.ini so the next session connects by itself.
     static void SaveConnectIni(bool a_autoConnect)
     {
@@ -4148,8 +4170,10 @@ namespace F4MP
         ImGuiMCP::SameLine();
         ImGuiMCP::Checkbox("Items", &cs.items);
         ImGuiMCP::SameLine();
-        ImGuiMCP::Checkbox("Quests", &cs.quests);
-        ImGuiMCP::Checkbox("When I join, catch my quests up to the host's (changes my save)", &cs.questCatchUp);
+        if (ImGuiMCP::Checkbox("Quests", &cs.quests))
+            SaveQuestSetting("Quests", cs.quests);
+        if (ImGuiMCP::Checkbox("When I join, catch my quests up to the host's (changes my save)", &cs.questCatchUp))
+            SaveQuestSetting("QuestCatchUp", cs.questCatchUp);
         ImGuiMCP::Checkbox("Send my own quest progress to the host (changes the host's save)", &cs.shareMyQuests);
         ImGuiMCP::Checkbox("Time of day + weather (follow the host)", &cs.worldTime);
         ImGuiMCP::Checkbox("Show other players' attacks, aiming and reloads", &cs.combatAnims);
@@ -4453,6 +4477,7 @@ F4SE_PLUGIN_LOAD(const F4SE::LoadInterface* a_f4se)
     REX::INFO("[FathersFallout] plugin loaded (CommonLibF4)");
     F4MP::CrashLog::Install();
     F4MP::Wars::Init(F4MP::IniPath());   // Wasteland Wars only when the launcher asked for it, this launch only
+    F4MP::LoadQuestSettings();
     if (F4MP::Wars::Mode()) F4MP::Wars::Voice::Init(F4MP::IniPath());   // Wars: nearby + radio voice
     else F4MP::Voice::Init(F4MP::IniPath());                            // campaign: proximity voice
     F4MP::Wars::Death::Install();                                        // Wars only: health stops at 1, Wars death

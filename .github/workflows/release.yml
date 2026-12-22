@@ -54,6 +54,8 @@ jobs:
         run: python -B tests/check_npc_ai.py
       - name: Check quest replay across travel, perk messages and scripted transitions
         run: python -B tests/check_companion_quests.py
+      - name: Check quest preferences across restarts
+        run: python -B tests/check_quest_settings.py
       - name: Distinguish grounded drops from scripted inventory removals
         run: python -B tests/check_drop_validation.py
       - name: Check corpse and container replies during loot transfers
@@ -117,6 +119,7 @@ jobs:
               'pickup request','before {} after {} confirmed',
               'DLC04GZBattlezone','DLC04GZMainQuest','[Coop] skipped unconfirmed drop',
               'DLC03MQ06_WindFarmHandling','[QuestSync] paused','[QuestSync] resumed','[QuestSync] waiting for perk message',
+              'MQ206BoS','MQ206Min','MQ206RR','[QuestSync] settings loaded','QuestCatchUp',
               '[Explosions] dropped','[Travel] cancelled trip','[Network] connection closed:',
               '[Body] PA outfit','PA clothing hint','armor still differs after retries','[AimHook] extra spine pose disabled') {
             if (!$strings.Contains($mark)) { throw "Missing $mark" }

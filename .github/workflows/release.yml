@@ -56,7 +56,7 @@ jobs:
         run: python -B tests/check_companion_quests.py
       - name: Check quest preferences across restarts
         run: python -B tests/check_quest_settings.py
-      - name: Distinguish grounded drops from scripted inventory removals
+      - name: Verify world drops, isolated inventories and delayed pickups
         run: python -B tests/check_drop_validation.py
       - name: Check corpse and container replies during loot transfers
         run: python -B tests/check_container_snapshots.py
@@ -103,8 +103,8 @@ jobs:
             $dest = if ($file.EndsWith('.dll')) { '../dist/client' } else { '../dist/symbols' }
             Copy-Item -LiteralPath $match[0].FullName -Destination $dest
           }
-      - name: Verify and package the 0.30.12 test client
-        if: github.ref == 'refs/heads/release/coop-relay-test-0.30.12'
+      - name: Verify and package the 0.30.13 test client
+        if: github.ref == 'refs/heads/release/coop-relay-test-0.30.13'
         shell: pwsh
         run: |
           $dll = 'dist/client/F4MPClient.dll'
@@ -114,8 +114,8 @@ jobs:
               [BitConverter]::ToUInt16($data, $pe + 4) -ne 0x8664 -or
               !([BitConverter]::ToUInt16($data, $pe + 22) -band 0x2000)) { throw 'Expected x64 DLL' }
           $strings = [Text.Encoding]::ASCII.GetString($data)
-          foreach ($mark in 'F4SEPlugin_Load','F4SEPlugin_Version','Coop Relay 0.30.12 (modified, test)','blocked removal burst','local power armor activation',
-              '[MirrorSave]',
+          foreach ($mark in 'F4SEPlugin_Load','F4SEPlugin_Version','Coop Relay 0.30.13 (modified, test)','blocked removal burst','local power armor activation',
+              '[MirrorSave]','[Drop] world copy','[FrameGuard] busy','possible return (unverified)','Revive request sent to',
               'pickup request','before {} after {} confirmed',
               'DLC04GZBattlezone','DLC04GZMainQuest','[Coop] skipped unconfirmed drop',
               'DLC03MQ06_WindFarmHandling','[QuestSync] paused','[QuestSync] resumed','[QuestSync] waiting for perk message',
@@ -131,16 +131,22 @@ jobs:
           $credits = (Get-Content -Raw -LiteralPath NOTICE) -split "CREDITS\r?\n-+\r?\n", 2
           if ($credits.Count -ne 2) { throw 'Missing credits' }
           @"
-          Coop Relay 0.30.12 (modified, test) | Windows x64
+          Coop Relay 0.30.13 (modified, test) | Windows x64
           Unofficial test client by banner90 for Update 30
 
           请使用问题发生前的独立测试存档。旧档丢失的建筑和已删除的机架不会自动恢复。
           退出游戏和启动器。备份原 DLL、.fos 及同名 .f4se，保留原有依赖和 INI。
           所有测试玩家把 F4MPClient.dll 同时替换到启动器的 mod 目录和游戏的 Data\F4SE\Plugins 目录。
-          如配置了 PluginsDir，请以自定义目录为准。进入游戏按 F1 确认 0.30.12。
+          如配置了 PluginsDir，请以自定义目录为准。进入游戏按 F1 确认 0.30.13。
           无需先装旧版客户端补丁。独立服务器沿用 0.30.1。回退时恢复两份 DLL 和配对存档。
 
           同一局请使用同一个测试包。普通箱子的战利品由全队共享。
+          双方装备同型号不同改装的枪，远离彼此后由一人丢枪或护甲。另一人检查装备、改装、背包和提示是否保持不变。
+          近距离交易请等对方看到物品后再拾取。远处的掉落最多等待 15 秒，换场景或超时后跳过。核对 [Drop] 日志。
+          同一机架穿脱期间检查 [FrameGuard] 记录，闲置时测试手动取放。该保护无法恢复之前消失的部件。
+          复核已死亡的哨兵是否仍被拉来。房主位置未知时确认本地动态敌人不会因区域分配被隐藏。
+          蹲下救援后先提示请求已发出，等队友退出倒地状态。若仍在倒地，4 秒后可重新蹲满 3 秒。
+          遇到崩溃请同时保留同一局的 Coop Relay 和 FathersFallout 日志，按 session 字段对应。
           让队友带一名随从靠近，记下该随从的人数和能对话的对象。另存新档，保留配对的 .fos 和同名 .f4se。
           退出游戏后重新加载该档，先单人查看，再与队友重连，检查是否多出副本，并核对 [MirrorSave] 和 [Dynamic] 日志。
           核子世界的银河区主任务和罗伯可战斗区任务需各自推进。远港和本篇中部分强制转场阶段不再远程重放，后续阶段仍可能推进。
@@ -171,7 +177,7 @@ jobs:
           "F4MPClient.dll SHA-256 $hash" >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ github.ref == 'refs/heads/release/coop-relay-test-0.30.12' && 'CoopRelay-0.30.12-test-client-win64' || 'client' }}
+          name: ${{ github.ref == 'refs/heads/release/coop-relay-test-0.30.13' && 'CoopRelay-0.30.13-test-client-win64' || 'client' }}
           path: dist/client
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
@@ -195,7 +201,8 @@ jobs:
       github.ref != 'refs/heads/release/coop-relay-test-0.30.9' &&
       github.ref != 'refs/heads/release/coop-relay-test-0.30.10' &&
       github.ref != 'refs/heads/release/coop-relay-test-0.30.11' &&
-      github.ref != 'refs/heads/release/coop-relay-test-0.30.12'
+      github.ref != 'refs/heads/release/coop-relay-test-0.30.12' &&
+      github.ref != 'refs/heads/release/coop-relay-test-0.30.13'
     runs-on: windows-2022
     timeout-minutes: 65
     steps:

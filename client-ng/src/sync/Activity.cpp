@@ -112,6 +112,7 @@ namespace F4MP::Activity
             bool operator==(const FrameStatus&) const = default;
         };
         FrameStatus g_localFrame;
+        RE::ObjectRefHandle g_wornFrame;
 
         RE::BGSKeyword* ArmorKeyword() { return RE::PowerArmor::GetArmorKeyword(); }
 
@@ -122,17 +123,35 @@ namespace F4MP::Activity
             return armo && kw && static_cast<RE::BGSKeywordForm*>(armo)->HasKeyword(kw);
         }
 
-        // Sample the player's actual furniture handles while they are valid. Keep
-        // only numbers for diagnostics and entry timing. Never look up an old frame.
-        void ObserveLocalFrame(RE::PlayerCharacter* player, bool in)
+        struct FrameRefs {
+            RE::NiPointer<RE::TESObjectREFR> occupied, current;
+        };
+
+        FrameRefs ReadLocalFrames(RE::PlayerCharacter* player, bool in)
         {
             auto* proc = player->currentProcess;
             auto* mh = proc ? proc->middleHigh : nullptr;
-            auto occupied = proc ? proc->GetOccupiedFurniture().get() : RE::NiPointer<RE::TESObjectREFR>{};
-            auto current = mh ? mh->currentFurniture.get() : RE::NiPointer<RE::TESObjectREFR>{};
+            auto occupiedHandle = proc ? proc->GetOccupiedFurniture() : RE::ObjectRefHandle{};
+            auto currentHandle = mh ? mh->currentFurniture : RE::ObjectRefHandle{};
+            FrameRefs refs{ occupiedHandle.get(), currentHandle.get() };
+            if (!IsPowerArmorFrame(refs.occupied.get())) refs.occupied.reset();
+            if (!IsPowerArmorFrame(refs.current.get())) refs.current.reset();
+
+            // Furniture handles can clear while worn. Carry only a single source
+            // observed in armor, never a prior activation, marker or numeric ID.
+            auto* occupied = refs.occupied.get();
+            auto* current = refs.current.get();
+            if (!in || (occupied && current && occupied != current)) g_wornFrame = {};
+            else if (occupied || current) g_wornFrame = occupied ? occupiedHandle : currentHandle;
+            return refs;
+        }
+
+        void ObserveLocalFrame(RE::PlayerCharacter* player, bool in)
+        {
+            auto [occupied, current] = ReadLocalFrames(player, in);
             FrameStatus now{};
-            if (IsPowerArmorFrame(occupied.get())) now.occupied = occupied->GetFormID();
-            if (IsPowerArmorFrame(current.get())) now.current = current->GetFormID();
+            if (occupied.get()) now.occupied = occupied->GetFormID();
+            if (current.get()) now.current = current->GetFormID();
             now.in = in;
             if (in || now.occupied || now.current) now.interaction = static_cast<uint32_t>(player->interactingState);
             if (now == g_localFrame) return;
@@ -145,6 +164,17 @@ namespace F4MP::Activity
     bool UsingLocalFrame()
     {
         return !g_localFrame.in && (g_localFrame.occupied || g_localFrame.current);
+    }
+
+    bool LocalPlayerUsingFrame(RE::TESObjectREFR* ref)
+    {
+        if (!IsPowerArmorFrame(ref)) return false;
+        auto* player = RE::PlayerCharacter::GetSingleton();
+        if (!player) return false;
+        // The inbox runs before Activity::Tick. Recheck both live handles even
+        // when the armor flag hasn't flipped yet or has just cleared on exit.
+        auto [occupied, current] = ReadLocalFrames(player, RE::PowerArmor::ActorInPowerArmor(*player));
+        return occupied.get() == ref || current.get() == ref || g_wornFrame.get().get() == ref;
     }
 
     bool IsPowerArmorFrame(RE::TESObjectREFR* ref)
@@ -436,6 +466,10 @@ namespace F4MP::Activity
             ApplyNpcActivity();
         }
         if (settings.equipment) SendPowerArmor();
+        else if (settings.items) {
+            if (auto* player = RE::PlayerCharacter::GetSingleton())
+                ReadLocalFrames(player, RE::PowerArmor::ActorInPowerArmor(*player));
+        } else g_wornFrame = {};
     }
 
     void InstallHooks() { InstallIdleHook(); }
@@ -448,6 +482,7 @@ namespace F4MP::Activity
         g_myArmorSent = {};
         g_reportedArmor.clear();
         g_localFrame = {};
+        g_wornFrame = {};
     }
 
     void OnGameLoaded()

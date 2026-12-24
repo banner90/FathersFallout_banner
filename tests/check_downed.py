@@ -31,7 +31,11 @@ namespace F4SEMenuFramework::Model { struct WindowInterface { bool IsOpen = fals
 namespace REX { void INFO(auto&&...) {} }
 struct Position { float x=0, y=0, z=0; };
 namespace RE {
-namespace SendHUDMessage { void ShowHUDMessage(auto&&...) {} }
+namespace SendHUDMessage {
+    int count=0;
+    std::string last;
+    void ShowHUDMessage(const char* text, auto&&...) { last=text; ++count; }
+}
 struct ActorValueInfo {};
 struct ActorValue {
     ActorValueInfo hp, *health=&hp, *speedMult=nullptr;
@@ -81,6 +85,7 @@ struct NetworkClient {
     std::string target="room";
     std::unordered_map<uint32_t,Position> peers;
     int revives=0;
+    uint32_t lastTarget=0;
     float sentLeft=0;
     static NetworkClient& GetInstance() { static NetworkClient n; return n; }
     bool IsConnected() { return connected; }
@@ -89,7 +94,10 @@ struct NetworkClient {
     auto GetRemotePlayers() { return peers; }
     void SendPacket(MessageType t, const void* data, size_t) {
         assert(connected);
-        if (t==MessageType::CoopRevive) ++revives;
+        if (t==MessageType::CoopRevive) {
+            ++revives;
+            lastTarget=static_cast<const CoopReviveMsg*>(data)->targetId;
+        }
         else sentLeft=static_cast<const CoopDownedMsg*>(data)->secondsLeft;
     }
 };
@@ -174,6 +182,37 @@ int main() {
     start(); OnRevive({2,1}); OnDowned({2,1,45}); player.sneaking=true; Tick();
     drop(); t+=4s; net.connected=true; net.peers[2]={}; Tick(); assert(net.revives==0);
     OnDowned({2,1,45}); Tick(); t+=3s; Tick(); assert(net.revives==1);
+
+    // The 117 ms heartbeat observed in play must neither restart the crouch nor repeat "IS DOWN".
+    namespace hud=RE::SendHUDMessage;
+    assert(hud::last=="Revive request sent to player." && net.lastTarget==2);
+    const int sent=hud::count;
+    t+=117ms; OnDowned({2,1,42}); Tick();
+    t+=3s; OnDowned({2,1,39}); Tick();
+    assert(hud::count==sent && net.revives==1);
+    OnDowned({3,0,0}); assert(hud::count==sent);
+    OnDowned({2,0,0}); OnDowned({2,0,0}); Tick();
+    assert(hud::count==sent+1 && hud::last=="player is no longer down.");
+
+    // A new down after an up is real. No reply means a full new hold after the deadline,
+    // even while the other player continues sending down-state heartbeats.
+    OnDowned({2,1,90}); assert(hud::last.starts_with("player IS DOWN!")); Tick();
+    t+=3s; Tick(); assert(net.revives==2);
+    t+=2s; OnDowned({2,1,85}); Tick();
+    t+=1999ms; Tick(); assert(!g_reviving && net.revives==2);
+    t+=1ms; Tick(); assert(g_reviving==2 && net.revives==2);
+    t+=2999ms; OnDowned({2,1,80}); Tick(); assert(net.revives==2);
+    t+=1ms; Tick(); assert(net.revives==3);
+
+    // Waiting for one teammate never blocks another. Leaving clears pending replies.
+    net.peers[3]={}; OnDowned({3,1,70}); Tick();
+    t+=3s; Tick(); assert(net.revives==4 && net.lastTarget==3);
+    drop(); net.connected=true; net.peers[3]={};
+    const int left=hud::count;
+    OnDowned({3,0,0}); Tick(); assert(hud::count==left);
+    OnDowned({3,1,60}); Tick(); assert(g_reviving==3);
+    const int beforeUp=hud::count;
+    OnDowned({3,0,0}); Tick(); assert(!g_reviving && hud::count==beforeUp);
 
     start(false,true); assert(!HoldsDeath()); net.peers.clear(); Tick();
     assert(!IsDown() && Wars::Death::died && !player.dead);

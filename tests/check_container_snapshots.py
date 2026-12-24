@@ -42,7 +42,7 @@ struct Clock {
     static time_point now() {return t;}
 };
 #pragma pack(push, 1)
-""" + section(wire, "struct CoopModEntry {", "struct CoopWorldRefTakenMsg {") + \
+""" + section(wire, "struct CoopModEntry {", "struct CoopEquipmentMsg {") + \
     section(wire, "struct CoopContainerSnapshotReqMsg {", "struct CoopQuestStageMsg {") + r"""
 #pragma pack(pop)
 static_assert(sizeof(CoopContainerChangeMsg)==216 && offsetof(CoopContainerPickupMsg,requestId)==216);
@@ -53,7 +53,7 @@ constexpr uint32_t corpse = 0x61ad2;
 constexpr uint32_t kDynamicFormIdStart = 0xFF000000;
 enum class MessageType { CoopContainerChange, CoopContainerSnapshotReq, CoopContainerSnapshot };
 namespace RE {
-enum class ENUM_FORM_ID {kCONT, kNPC};
+enum class ENUM_FORM_ID {kCONT, kNPC, kFURN};
 enum class ACTOR_LIFE_STATE {kDead, kAlive, kBleedout};
 struct Actor {ACTOR_LIFE_STATE lifeState=ACTOR_LIFE_STATE::kDead;};
 struct Base {
@@ -73,12 +73,13 @@ struct TESObjectREFR {
     Inventory* inventoryList;
     Base base{};
     Actor actor{};
-    bool loaded=true;
+    bool loaded=true, disabled=false, hidden=false;
     Base* GetObjectReference(){return &base;}
     template<class T> T* As(){return base.kind==ENUM_FORM_ID::kNPC?&actor:nullptr;}
     uint32_t GetFormID() const {return corpse;}
     bool Get3D() const {return loaded;}
-    bool IsDisabled() const {return false;}
+    bool IsDisabled() const {return disabled;}
+    void Disable(){disabled=true;}
     bool IsDeleted() const {return false;}
     int GetPosition() const {return 0;}
     ObjectRefHandle GetHandle(){return {this};}
@@ -99,6 +100,16 @@ template <class T> T* LookupForm(uint32_t f){
     for(auto* obj:{&item,&cola,&food}) if(obj->id==f) return obj;
     return nullptr;
 }
+template <> RE::TESObjectREFR* LookupForm<RE::TESObjectREFR>(uint32_t f){
+    return f==corpse?active:nullptr;
+}
+namespace Activity {
+    RE::TESObjectREFR* busy=nullptr;
+    bool IsPowerArmorFrame(RE::TESObjectREFR* ref){return ref->base.kind==RE::ENUM_FORM_ID::kFURN;}
+    bool LocalPlayerUsingFrame(RE::TESObjectREFR* ref){return IsPowerArmorFrame(ref) && ref==busy;}
+}
+bool IsHost(){return active==&owner;}
+namespace Workshop {void HideRef(RE::TESObjectREFR* ref){ref->hidden=true;}}
 namespace Authority {
     uint32_t elected=87;
     uint32_t host=87;
@@ -154,8 +165,7 @@ void Send(MessageType t,CoopContainerSnapshotMsg out){response=roundTrip(t,out);
 void Send(MessageType t,CoopContainerChangeMsg out){change=roundTrip(t,out);}
 void Send(MessageType t,CoopContainerPickupMsg out){change=roundTrip(t,out).change;}
 """ + section(coop,"std::unordered_map<uint32_t, int32_t> CollectContents(", "void AddItems(") + \
-    section(coop,"struct PendingContainer {", "void OnWorldRefTaken(") + \
-    section(coop[coop.index("void OnWorldRefTaken("):],"void OnSnapshotRequest(", "// ---------- load-order fingerprint") + r"""
+    section(coop,"struct PendingContainer {", "// ---------- load-order fingerprint") + r"""
 void request(){
     active=&guest;
     query={};
@@ -185,7 +195,45 @@ void move(int delta, bool expectPickup=false){
     active=&guest;
     waiting.swap(g_pendingSnapshot);
 }
+void testFrameTransfers(){
+    owner.base.kind=guest.base.kind=RE::ENUM_FORM_ID::kFURN;
+    owner.number()=guest.number()=1;
+    Activity::busy=&owner;
+    assert(!IsLootTarget(&owner) && !IsStaticBox(&owner,0,corpse));
+    // A legacy withdrawal, a deposit and an extended pickup must all leave a busy frame alone.
+    move(-1);assert(owner.number()==1);
+    move(1);assert(owner.number()==1);
+    auto transfer=change;
+    transfer.numMods=1;
+    active=&owner;
+    OnContainerChange(transfer);  // AddModdedItem aborts if called
+    active=&guest;
+    transfer.numMods=0;
+    transfer.count=-1;
+    roundTrip(MessageType::CoopContainerChange,CoopContainerPickupMsg{transfer,123});
+    active=&owner;
+    ReceiveContainerChange(inbox);
+    assert(owner.number()==1 && !g_stats.applied && !g_stats.containerOps && !response.requestId);
+
+    // Another frame is in use. Manual transfers on the free one still work.
+    Activity::busy=&guest;
+    active=&guest;
+    move(-1);assert(!owner.number() && !guest.number());
+    move(1);assert(owner.number()==1 && guest.number()==1 && g_stats.containerOps==2);
+    Activity::busy=nullptr;
+    for(auto* ref:{&owner,&guest}){
+        active=ref;
+        OnWorldRefTaken({85,corpse});
+        assert(!ref->hidden && !ref->disabled);
+        ref->base.kind=RE::ENUM_FORM_ID::kNPC;
+        OnWorldRefTaken({85,corpse});
+        assert(ref->disabled==IsHost() && ref->hidden!=IsHost());
+        ref->disabled=ref->hidden=false;
+    }
+    assert(g_stats.applied==4);
+}
 int main(){
+    testFrameTransfers();
     // Old packets cannot be mistaken for a request/reply with zero-valued new fields.
     inbox.payload.resize(12);assert(!As<CoopContainerSnapshotReqMsg>(inbox));
     inbox.payload.resize(784);assert(!As<CoopContainerSnapshotMsg>(inbox));

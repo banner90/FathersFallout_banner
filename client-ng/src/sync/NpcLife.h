@@ -10,6 +10,8 @@ namespace F4MP::NpcLife
 {
     // Game thread only. The owner classifies the engine state before it is sent.
     void Encode(RE::Actor* actor, Network::NpcStateMsg& state);
+    // Moving an unloaded placed reference needs an explicit live owner state.
+    bool CanPull(RE::Actor* actor, const Network::NpcStateMsg& state);
     bool MayRevive(RE::Actor* actor, const Network::NpcStateMsg& state);
 
     // Return true only when the regular movement and combat mirror may run.

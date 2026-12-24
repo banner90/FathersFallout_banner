@@ -25,6 +25,7 @@ namespace F4MP::Activity
     void Reset();  // disconnected / before a save or travel
     void OnGameLoaded();
     bool IsPowerArmorFrame(RE::TESObjectREFR* a_ref);
+    bool LocalPlayerUsingFrame(RE::TESObjectREFR* a_ref);  // live instance check before applying a transfer
     bool UsingLocalFrame();  // last main-thread sample, including the entry animation
     void NoteFrameActivation(RE::TESObjectREFR* a_target);
 

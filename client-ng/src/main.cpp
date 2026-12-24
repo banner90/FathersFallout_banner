@@ -3132,8 +3132,8 @@ namespace F4MP
     }
 
     // ---- The host's world, NPCs: a guest sees the host's people where the host has them. ----
-    // An NPC the host has near us but that our world keeps elsewhere (Preston still in Concord in a
-    // newer save), disabled (not met yet) or dead is brought here; from then on NpcsSync drives it.
+    // A confirmed live host NPC may be elsewhere, disabled or dead in our save.
+    // Bring it here only when its local life state also permits the move.
     // This changes the guest's own save: while playing as a guest, the host's world is the world.
     static std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> g_lastPull;
     static std::unordered_map<uint32_t, int> g_pullTries;   // pulls in a row that left it without 3D
@@ -3149,6 +3149,7 @@ namespace F4MP
 
     static void PullHostNpc(RE::Actor* actor, const Network::NpcStateMsg& s)
     {
+        if (!NpcLife::CanPull(actor, s)) return;
         auto* pl = RE::PlayerCharacter::GetSingleton();
         if (!pl || IsHost() || !HostInMySpace()) return;
         const auto here = pl->GetPosition();
@@ -4151,7 +4152,7 @@ namespace F4MP
     static void __stdcall RenderMenu()
     {
         auto& net = Network::NetworkClient::GetInstance();
-        ImGuiMCP::TextDisabled("Coop Relay 0.30.12 (modified, test)");
+        ImGuiMCP::TextDisabled("Coop Relay 0.30.13 (modified, test)");
         ImGuiMCP::TextDisabled("FathersFallout - Copyright (C) 2026 FatherLamb");
         ImGuiMCP::TextDisabled("F4MP - Copyright (C) 2020 Alin Octavian, Benjamin Kyd. Rework by Jous99.");
         Downed::RenderMenu();
@@ -4471,7 +4472,7 @@ F4SE_PLUGIN_LOAD(const F4SE::LoadInterface* a_f4se)
 {
     const bool logReady = F4MP::CrashLog::KeepPreviousLog(a_f4se->GetSaveFolderName());
     F4SE::Init(a_f4se, { .log = logReady, .trampoline = true, .trampolineSize = 2048 });
-    REX::INFO("Coop Relay 0.30.12 (modified, test)");
+    REX::INFO("Coop Relay 0.30.13 (modified, test)");
     REX::INFO("FathersFallout - Copyright (C) 2026 FatherLamb");
     REX::INFO("F4MP - Copyright (C) 2020 Alin Octavian, Benjamin Kyd. Rework by Jous99. (GPL v3 + NOTICE)");
     REX::INFO("[FathersFallout] plugin loaded (CommonLibF4)");

@@ -64,7 +64,12 @@ namespace F4MP::DynamicActors
         };
         std::unordered_map<uint64_t, LocalCopy> g_map;
         std::unordered_map<uint32_t, uint64_t> g_mappedLocal;   // local FormID -> (owner, ref)
-        std::unordered_map<uint32_t, RE::ObjectRefHandle> g_suppressed;
+        struct SuppressedActor
+        {
+            RE::ObjectRefHandle handle;
+            bool lostHost = false;
+        };
+        std::unordered_map<uint32_t, SuppressedActor> g_suppressed;
         // Remember origin separately from control. A copy can remain in the cell after
         // its route expires, even after MarkAsDeleted or a transient form lookup failure.
         std::unordered_map<uint32_t, RE::ObjectRefHandle> g_copyOrigins;
@@ -151,7 +156,7 @@ namespace F4MP::DynamicActors
                 g_mappedLocal.erase(copy.fid);
                 return true;
             });
-            auto gone = [](const auto& item) { return !CurrentActor(item.first, item.second); };
+            auto gone = [](const auto& item) { return !CurrentActor(item.first, item.second.handle); };
             std::erase_if(g_copyOrigins, [](const auto& item) { return !item.second.get(); });
             std::erase_if(g_companions, [](const auto& item) { return !item.second.handle.get(); });
             std::erase_if(g_suppressed, gone);
@@ -518,6 +523,41 @@ namespace F4MP::DynamicActors
         return true;
     }
 
+    // A guest cannot announce new encounters without the host position. If
+    // that position disappears, revisit only the actors we actually hid. Keep
+    // this pending across a quick reconnect until the old copies expire.
+    static void RecoverSuppressed(bool hostKnown)
+    {
+        for (auto it = g_suppressed.begin(); it != g_suppressed.end();) {
+            auto& entry = it->second;
+            if (!entry.lostHost) { ++it; continue; }
+            auto* a = CurrentActor(it->first, entry.handle);
+            if (!a || !a->IsDisabled() || IsCoopOwned(a)) {
+                it = g_suppressed.erase(it);
+                continue;
+            }
+            if (hostKnown && !Authority::IOwnArea(a)) {
+                entry.lostHost = false;
+                ++it;
+                continue;
+            }
+            // FF IDs cannot be matched across saves. Even an unplaced or dead
+            // encounter nearby can represent this spawn. Wait for expiry.
+            const auto pos = a->GetPosition();
+            const float range = Range::Loaded();
+            const bool pending = std::any_of(g_announced.begin(), g_announced.end(), [&](const auto& item) {
+                if (static_cast<uint32_t>(item.first) < kRuntimeIdStart) return false;
+                auto copy = g_map.find(item.first);
+                if (copy != g_map.end() && copy->second.companion) return false;
+                return Dist2(item.second.pos, pos) <= range * range;
+            });
+            if (pending) { ++it; continue; }
+            a->Enable(false);
+            REX::INFO("[Dynamic] restored local runtime actor {:#x} after losing host coverage", it->first);
+            it = g_suppressed.erase(it);
+        }
+    }
+
     void ClientTick()
     {
         auto* pl = Player();
@@ -612,9 +652,14 @@ namespace F4MP::DynamicActors
 
         // 4. In areas another player owns, our own runtime actors (random encounters, scripted
         //    spawns) would duplicate theirs. Disable the ones nobody announced to us.
+        const bool hostKnown = Authority::HostAreaKnown();
+        if (!hostKnown)
+            for (auto& [_, entry] : g_suppressed) entry.lostHost = true;
         static Clock::time_point s_lastSweep{};
-        if (g_suppress && !g_inFlight && now - s_lastSweep > std::chrono::seconds(2)) {
+        if (!g_inFlight && !Explosions::Transitioning() && now - s_lastSweep > std::chrono::seconds(2)) {
             s_lastSweep = now;
+            RecoverSuppressed(hostKnown);
+            if (!hostKnown || !g_suppress) return;
             std::vector<RE::Actor*> ghosts;
             ForEachRuntimeActor(Range::Loaded(), [&](RE::Actor* a) {
                 // A mod can create a legitimate runtime follower. It stays local
@@ -627,7 +672,7 @@ namespace F4MP::DynamicActors
                 const auto handle = a->GetHandle();
                 if (!handle || CurrentActor(a->GetFormID(), handle) != a) continue;
                 a->Disable();
-                if (g_suppressed.emplace(a->GetFormID(), handle).second)
+                if (g_suppressed.emplace(a->GetFormID(), SuppressedActor{ handle }).second)
                     REX::INFO("[Dynamic] disabled local-only runtime actor {:#x} (another player owns this area)", a->GetFormID());
             }
         }
@@ -784,8 +829,8 @@ namespace F4MP::DynamicActors
         g_companionKeys.clear();
         g_lastAnnounced.clear();
         // Our own spawns we hid while another player ran the area: back in our world.
-        for (const auto& [fid, handle] : g_suppressed)
-            if (auto* a = CurrentActor(fid, handle); a && a->IsDisabled()) a->Enable(false);
+        for (const auto& [fid, entry] : g_suppressed)
+            if (auto* a = CurrentActor(fid, entry.handle); a && a->IsDisabled()) a->Enable(false);
         g_suppressed.clear();
         // Keep weak origin records for copies whose disable/delete has not settled.
         PruneCopies();

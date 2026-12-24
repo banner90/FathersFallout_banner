@@ -107,6 +107,8 @@ int main() {
     check(fault.find("GAME CRASHED") != std::string::npos &&
           fault.find("reading address 0x20") != std::string::npos, "first chance followed by fatal marker");
 
+    check(fault.find("possible return") == std::string::npos, "no null-call hints for a read fault");
+
     for (const auto& file : {run, crash, prev, older}) {
         const auto lock = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -128,6 +130,54 @@ int main() {
           "third restart expires matching files");
     std::ofstream(crash) << "only report";
     check(start() && read(report) == "only report" && !fs::exists(prev), "missing runtime never borrows a file");
+    // Null execution can reach the fatal filter with no first-chance report. Use a real
+    // stack buffer and executable image address, without raising an actual exception.
+    er.ExceptionAddress = nullptr;
+    er.ExceptionInformation[0] = 8;
+    er.ExceptionInformation[1] = 0;
+    DWORD64 slots[17]{};
+    slots[0] = reinterpret_cast<DWORD64>(&g_session); // image data, not code
+    slots[1] = 1;
+    slots[2] = slots[16] = reinterpret_cast<DWORD64>(&TestDocuments);
+    ctx.Rsp = reinterpret_cast<DWORD64>(slots);
+    g_inside = false;
+    g_lastReported = nullptr;
+    OnCrash(&ep);
+    const auto nullCall = read(crash);
+    check(nullCall.find("executing address 0x0") != std::string::npos &&
+          nullCall.find("RSP+0x10 possible return (unverified) test.exe+0x") != std::string::npos,
+          "null call without a previous report includes a module offset");
+    check(nullCall.find("  #") == std::string::npos && nullCall.find("RSP+0x0 ") == std::string::npos &&
+          nullCall.find("RSP+0x8 ") == std::string::npos && nullCall.find("RSP+0x80 ") == std::string::npos,
+          "no guessed frames, data, invalid pointers or words beyond the window");
+
+    for (auto& slot : slots) slot = reinterpret_cast<DWORD64>(&TestDocuments);
+    g_inside = false;
+    OnException(&ep);
+    OnCrash(&ep);
+    const auto bounded = read(crash).substr(nullCall.size());
+    check(bounded.find("RSP+0x0 possible return") != std::string::npos &&
+          bounded.find("RSP+0x18 possible return") != std::string::npos &&
+          bounded.find("RSP+0x20 possible return") == std::string::npos &&
+          bounded.find("GAME CRASHED (the exception above)") != std::string::npos &&
+          bounded.find("executing") == bounded.rfind("executing"), "at most four hints and one report");
+
+    ctx.Rsp = ~DWORD64{7};
+    g_closing = true;
+    g_inside = false;
+    OnException(&ep);
+    OnCrash(&ep);
+    const auto closing = read(crash).substr(nullCall.size() + bounded.size());
+    check(closing.find("no return candidates") != std::string::npos &&
+          closing.find("GAME CLOSED") != std::string::npos && closing.find("GAME CRASHED") == std::string::npos,
+          "unreadable RSP is harmless and quit filtering remains active");
+    const auto before = read(crash).size();
+    g_closing = false;
+    g_inside = false;
+    OnException(&ep);  // the first-chance cap is exhausted and the same record is reused
+    OnCrash(&ep);
+    check(read(crash).substr(before).find("executing address 0x0") != std::string::npos,
+          "fatal null call still reports after the first-chance limit");
     std::cout << checks << " crash log checks passed\n";
 }
 """

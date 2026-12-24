@@ -152,6 +152,17 @@ namespace F4MP::NpcLife
         if ((s.flags & (Network::kNpcDown | Network::kNpcLifePending)) && s.health < 1.0f) s.health = 1.0f;
     }
 
+    bool CanPull(RE::Actor* actor, const Network::NpcStateMsg& s)
+    {
+        // Health can remain positive after death. A legacy packet does not
+        // distinguish an unconscious actor from a live one. Leave both in place.
+        if (!actor || actor->IsDeleted() || !(s.flags & Network::kNpcLifeKnown) || Read(s) != Report::Up)
+            return false;
+        if (!std::isfinite(s.x) || !std::isfinite(s.y) || !std::isfinite(s.z)) return false;
+        const auto life = Local(actor);
+        return life == Life::kDead || (life == Life::kAlive && !actor->IsDead(false));
+    }
+
     bool MayRevive(RE::Actor* actor, const Network::NpcStateMsg& s)
     {
         return Local(actor) == Life::kDead && Read(s) == Report::Up;

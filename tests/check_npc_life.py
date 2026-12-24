@@ -15,6 +15,8 @@ assert 'NpcLife::Release(localFid)' in main and 'NpcLife::BeforeSave()' in main
 assert 'NpcLife::Clear(true)' in coop and 'NpcLife::Clear(false)' in coop
 assert main.index('ReleaseAllDriven();',main.index('if (s_sentAppearance)')) < main.index('Coop::OnDisconnected();')
 assert 'NpcLife::Paused(npc)' in coop and 'if (hostDead)' not in coop
+pull = main[main.index("static void PullHostNpc("):main.index("static void HideNpcsTheHostLacks(")]
+assert "PullHostNpc(actor, s);" in main
 # Include the real expiration check and end-of-frame ownership sweep. The
 # fixture supplies actors, spawn identity and the engine side of ReleaseDriven.
 network = (src / "network/NetworkClient.cpp").read_text(encoding="utf-8")
@@ -79,7 +81,8 @@ struct Actor {
     bool deleted=false,disabled=false,loaded=true,canDie=true;
     L lifeState=L::kAlive;
     float hp=100;
-    int kills=0,raises=0,down=0,up=0,stops=0,moves=0,healthWrites=0;
+    int kills=0,raises=0,down=0,up=0,stops=0,moves=0,healthWrites=0,enables=0;
+    void Enable(bool){disabled=false;++enables;}
     ObjectRefHandle currentCombatTarget;
     NiPoint3 pos{};
     ObjectRefHandle GetHandle(){return {this};}
@@ -108,7 +111,16 @@ struct Actor {
     void KillImpl(Actor*,float,bool,bool){++kills;if(canDie)lifeState=L::kDead;}
 };
 }
-namespace REX{template<class... Args>void INFO(Args...){}}
+namespace RE {
+struct PlayerCharacter {static Actor* GetSingleton(){static Actor p;return &p;}};
+struct Console {static inline int calls=0;static void ExecuteCommand(const char*){++calls;}};
+}
+namespace REX{template<class... Args>void INFO(Args...){} template<class... Args>void WARN(Args...){}}
+namespace Range {float Loaded(){return 1000.f;}}
+bool IsHost(){return false;}
+bool HostInMySpace(){return true;}
+std::unordered_map<unsigned,FakeClock::time_point> g_lastPull;
+std::unordered_map<unsigned,int> g_pullTries;
 namespace F4MP {
 namespace Coop {
 void ReleaseNpcMirror(unsigned){}
@@ -151,6 +163,36 @@ NpcStateMsg report(L life, float hp=0){
     Actor sender;sender.lifeState=life;
     NpcStateMsg msg{};msg.flags=7;msg.health=hp;msg.x=500;
     Encode(&sender,msg);assert((msg.flags&7)==7);return msg;
+}
+""" + pull.replace("std::chrono::steady_clock::now()", "FakeClock::now()") + r"""
+void testPull(){
+    // p181 sent a confirmed death at positive HP for this unloaded sentry.
+    Actor a;a.id=a.source=0x23aed4;a.owner=181;a.copy=false;a.loaded=false;
+    a.disabled=true;a.hp=750;
+    auto dead=report(L::kDead,669.8f);dead.flags=kNpcLifeKnown;
+    auto up=report(L::kAlive,669.8f);
+    auto legacy=up;legacy.flags=0;
+    auto legacyDead=dead;legacyDead.flags=0;
+    auto invalid=up;invalid.z=NAN;
+    for(auto life:{L::kUnconscious,L::kAlive,L::kDead,L::kEssentialDown,L::kDying,L::kBleedout}){
+        a.lifeState=life;
+        for(auto msg:{dead,legacyDead,legacy,invalid,report(L::kBleedout),report(L::kEssentialDown),
+                      report(L::kUnconscious,750),report(L::kDying,750),report(L::kAlive,0),
+                      report(L::kAlive,INFINITY)}) PullHostNpc(&a,msg);
+        if(life!=L::kAlive && life!=L::kDead) PullHostNpc(&a,up);
+        assert(a.disabled && a.lifeState==life && a.hp==750 && !a.enables && !a.moves && !a.raises);
+        assert(!RE::Console::calls && g_lastPull.empty() && g_pullTries.empty());
+    }
+    a.lifeState=L::kAlive;PullHostNpc(&a,up);
+    assert(a.enables==1 && !a.disabled && !a.raises && a.moves==1 && a.pos.x==500);
+    now+=11s;a.lifeState=L::kDead;PullHostNpc(&a,up);
+    assert(a.raises==1 && a.moves==2 && RE::Console::calls==2 && g_pullTries[a.id]==2);
+    // Already-loaded actors retain the existing legacy sync and corpse correction.
+    a.loaded=true;assert(Update(&a,a.owner,a.source,legacy));
+    a.lifeState=L::kDead;a.pos={};
+    assert(!Update(&a,a.owner,a.source,dead));now+=6s;
+    assert(!Update(&a,a.owner,a.source,dead) && a.moves==3 && a.pos.x==500 && a.pos.z==30);
+    assert(a.raises==1 && RE::Console::calls==2);Release(a.id);
 }
 bool tick(Actor& a,NpcStateMsg msg){
     DynamicActors::selected=&a;
@@ -260,6 +302,7 @@ void testStateGap(){
     DynamicActors::selected=nullptr;
 }
 int main(){
+    testPull();
     testStateGap();
     assert(!Paused(nullptr));
     auto up=report(L::kAlive,50),dead=report(L::kDead),down=report(L::kEssentialDown),bleed=report(L::kBleedout);
@@ -334,7 +377,7 @@ int main(){
         assert(!a.up&&!a.boolFlags.value);Clear(true);assert(!Paused(&a));
     }
     assert(mirrors.empty());
-    std::puts("PASS: state expiry, pose grace, 6 resident mappings, down/recover, pending, death, old sender, retries, save, handoff, ID reuse");
+    std::puts("PASS: placed sentry pull guard, corpse correction, state expiry, pose grace, 6 resident mappings, down/recover, pending, death, old sender, retries, save, handoff, ID reuse");
 }
 """
 run_check(cpp, "life-check-")

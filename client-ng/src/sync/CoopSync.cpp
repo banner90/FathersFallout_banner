@@ -1437,6 +1437,11 @@ namespace F4MP::Coop
                     REX::INFO("[Loot] box {:#x} pickup {} unresolved, no reply", m.containerFormId, pickupRequest);
                 return;
             }
+            if (Activity::LocalPlayerUsingFrame(cont)) {
+                REX::INFO("[FrameGuard] busy {:08X} skipped player {} item {:08X} delta {}",
+                    cont->GetFormID(), m.senderId, m.itemFormId, m.count);
+                return;
+            }
             g_pendingSnapshot.erase(cont->GetFormID());   // another player changed it while we waited
             if (m.count > 0 && m.numMods > 0) {
                 int32_t added = 0;
@@ -1482,6 +1487,10 @@ namespace F4MP::Coop
         {
             auto* ref = LookupForm<RE::TESObjectREFR>(m.refFormId);
             if (!ref || ref->IsDisabled()) return;
+            if (Activity::IsPowerArmorFrame(ref)) {
+                REX::INFO("[FrameGuard] ignored world pickup {:08X} from player {}", m.refFormId, m.senderId);
+                return;
+            }
             // The host's world is the real one: an item taken there is gone. A guest only hides it while
             // connected (its own save gets it back), like the host's scrapped objects.
             if (IsHost()) ref->Disable();
@@ -2790,10 +2799,12 @@ namespace F4MP::Coop
         struct DropKeyHash {
             size_t operator()(const DropKey& k) const { return (size_t(k.owner) << 32) ^ k.ref; }
         };
-        std::unordered_map<DropKey, uint32_t, DropKeyHash> g_dropCopies;   // remote drop -> our copy
+        struct DropCopy { uint32_t id; RE::ObjectRefHandle handle; };
+        struct IncomingDrop { CoopItemDroppedMsg msg; Clock::time_point received; };
+        std::unordered_map<DropKey, IncomingDrop, DropKeyHash> g_incomingDrops;  // game thread only
+        std::unordered_map<DropKey, DropCopy, DropKeyHash> g_dropCopies;
         std::unordered_map<uint32_t, DropKey> g_dropByLocalRef;            // our copy -> remote drop
         std::unordered_map<uint32_t, RE::ObjectRefHandle> g_myDrops;       // originals, protected against FormID reuse
-        std::atomic<bool> g_placingDrop{ false };                          // our own placement, not a drop
 
         // Scripted RemoveItem and a real drop can both report player -> 0 with a valid ref.
         // Events may run on the VM thread. Only inspect the world on the game thread.
@@ -2838,6 +2849,7 @@ namespace F4MP::Coop
             g_myDrops.clear();
             g_dropByLocalRef.clear();
             g_dropCopies.clear();
+            g_incomingDrops.clear();
         }
 
         bool OnGround(RE::TESObjectREFR* ref, RE::PlayerCharacter* player, uint32_t space)
@@ -2915,42 +2927,102 @@ namespace F4MP::Coop
             }
         }
 
-        void OnItemDropped(const CoopItemDroppedMsg& m)
+        // A remote drop must never pass through an inventory. Removing by base
+        // form can select the receiver's equipped gun instead of the new stack.
+        void OnItemDropped(const CoopItemDroppedMsg& m, Clock::time_point received)
         {
-            if (m.space && Authority::LocalSpace() && m.space != Authority::LocalSpace()) return;  // elsewhere
-            auto* obj = LookupForm<RE::TESBoundObject>(m.itemFormId);
+            if (!m.senderId || m.senderId == NetworkClient::GetInstance().GetPlayerId() ||
+                !m.refFormId || !m.itemFormId || !m.space || m.count <= 0 || m.count > INT16_MAX ||
+                m.numMods > kMaxItemMods || !std::isfinite(m.x) || !std::isfinite(m.y) || !std::isfinite(m.z)) return;
             const DropKey key{ m.senderId, m.refFormId };
-            // The dropper's body carries the items for a moment (the local player would show
-            // "Added/Removed" messages); RemoveItem with a drop location makes a normal world item.
-            RE::TESObjectREFR* carrier = nullptr;
-            for (auto& [pid, bodyId] : GetBodies())
-                if (pid == m.senderId) carrier = LookupForm<RE::TESObjectREFR>(bodyId);
-            if (!carrier) carrier = RE::PlayerCharacter::GetSingleton();
-            if (!obj || !carrier || m.count <= 0 || g_dropCopies.count(key)) return;
-            const RE::NiPoint3 at{ m.x, m.y, m.z };
-            g_placingDrop = true;
-            AddItems(carrier, obj, m.count);
-            RE::TESObjectREFR::RemoveItemData data(obj, m.count);
-            data.reason = RE::ITEM_REMOVE_REASON::KDropping;
-            data.dropLoc = &at;
-            auto handle = carrier->RemoveItem(data);
-            g_placingDrop = false;
+            if (g_dropCopies.contains(key) || g_incomingDrops.size() >= 64) return;
+            g_incomingDrops.try_emplace(key, IncomingDrop{ m, received });
+        }
+
+        bool DroppableForm(RE::ENUM_FORM_ID type)
+        {
+            using T = RE::ENUM_FORM_ID;
+            switch (type) {
+            case T::kARMO: case T::kWEAP: case T::kAMMO: case T::kALCH:
+            case T::kMISC: case T::kBOOK: case T::kKEYM: case T::kNOTE:
+            case T::kINGR: case T::kSLGM:
+                return true;
+            default:
+                return false;
+            }
+        }
+
+        void PlaceDrop(const DropKey& key, const CoopItemDroppedMsg& m, RE::TESObjectCELL* cell)
+        {
+            auto* obj = LookupForm<RE::TESBoundObject>(m.itemFormId);
+            auto* dh = RE::TESDataHandler::GetSingleton();
+            if (!obj || !DroppableForm(obj->GetFormType()) || !dh) return;
+            RE::NEW_REFR_DATA data;
+            data.object = obj;
+            data.location = { m.x, m.y, m.z };
+            data.direction = { 0.0f, 0.0f, 0.0f };
+            if (cell->IsInterior()) data.interior = cell;
+            else data.world = cell->worldSpace;
+            auto handle = dh->CreateReferenceAtLocation(data);
             auto ref = handle.get();
             if (!ref) {
-                REX::WARN("[Coop] drop {:08X} x{} from player {}: could not place a copy", m.itemFormId, m.count, m.senderId);
+                REX::WARN("[Drop] could not place {:08X} from player {}", m.itemFormId, m.senderId);
                 return;
             }
-            CancelPendingDrop(ref->GetFormID());
-            g_myDrops.erase(ref->GetFormID());   // FormID reused: our old drop there is gone
-            if (auto it = g_dropByLocalRef.find(ref->GetFormID()); it != g_dropByLocalRef.end()) {
+            if (m.count > 1) {
+                if (!ref->extraList) {
+                    ref->Disable();
+                    ref->SetDelete(true);
+                    return;
+                }
+                ref->extraList->SetCount(static_cast<int16_t>(m.count));
+            }
+            const auto id = ref->GetFormID();
+            CancelPendingDrop(id);
+            g_myDrops.erase(id);
+            if (auto it = g_dropByLocalRef.find(id); it != g_dropByLocalRef.end()) {
                 g_dropCopies.erase(it->second);
                 g_dropByLocalRef.erase(it);
             }
             ApplyMods(ref.get(), m.mods, m.numMods);
-            g_dropCopies[key] = ref->GetFormID();
-            g_dropByLocalRef[ref->GetFormID()] = key;
+            g_dropCopies[key] = { id, handle };
+            g_dropByLocalRef[id] = key;
             g_stats.applied++;
-            REX::INFO("[Coop] player {} dropped {:08X} x{}: copy {:#x} placed", m.senderId, m.itemFormId, m.count, ref->GetFormID());
+            REX::INFO("[Drop] world copy {:#x} for player {} drop {:#x} item {:08X} x{}", id, m.senderId, m.refFormId, m.itemFormId, m.count);
+        }
+
+        // Drain only after all pickups in this inbox have cancelled pending
+        // copies. Time spent in loading screens counts against the deadline.
+        void PlaceNearbyDrops(uint64_t session)
+        {
+            if (g_incomingDrops.empty()) return;
+            const auto now = Clock::now();
+            auto* player = RE::PlayerCharacter::GetSingleton();
+            auto* cell = player ? player->GetParentCell() : nullptr;
+            const auto space = Authority::LocalSpace();
+            const bool ready = space && cell && cell->IsAttached() && !Explosions::Transitioning();
+            auto& net = NetworkClient::GetInstance();
+            unsigned budget = 4;
+            for (auto it = g_incomingDrops.begin(); it != g_incomingDrops.end();) {
+                const auto& m = it->second.msg;
+                if (now - it->second.received > std::chrono::seconds(15) || (ready && space != m.space)) {
+                    REX::INFO("[Drop] skipped stale or wrong space from player {} item {:08X}", m.senderId, m.itemFormId);
+                    it = g_incomingDrops.erase(it);
+                    continue;
+                }
+                const RE::NiPoint3 at{ m.x, m.y, m.z };
+                if (!ready || !budget || !(at.GetDistance(player->GetPosition()) <= Range::BodySpawn())) {
+                    ++it;
+                    continue;
+                }
+                if (net.ActiveSession() != session) {
+                    g_incomingDrops.clear();
+                    return;
+                }
+                PlaceDrop(it->first, m, cell);
+                it = g_incomingDrops.erase(it);
+                --budget;
+            }
         }
 
         void RemoveDropRef(uint32_t fid)
@@ -2964,6 +3036,7 @@ namespace F4MP::Coop
         void OnDropTaken(const CoopDropTakenMsg& m)
         {
             const DropKey key{ m.ownerId, m.ownerRefFormId };
+            g_incomingDrops.erase(key);
             if (m.ownerId == NetworkClient::GetInstance().GetPlayerId()) {
                 if (auto own = g_myDrops.find(m.ownerRefFormId); own != g_myDrops.end()) {
                     auto original = own->second.get();
@@ -2973,10 +3046,14 @@ namespace F4MP::Coop
                 }
                 REX::INFO("[Coop] player {} picked up our drop {:#x}", m.senderId, m.ownerRefFormId);
             } else if (auto it = g_dropCopies.find(key); it != g_dropCopies.end()) {
-                RemoveDropRef(it->second);
-                g_dropByLocalRef.erase(it->second);
+                const auto copy = it->second;
+                g_dropByLocalRef.erase(copy.id);
                 g_dropCopies.erase(it);
-                REX::INFO("[Coop] player {} picked up player {}'s drop: our copy removed", m.senderId, m.ownerId);
+                auto ref = copy.handle.get();
+                if (ref && ref.get() == LookupForm<RE::TESObjectREFR>(copy.id)) {
+                    RemoveDropRef(copy.id);
+                    REX::INFO("[Coop] player {} picked up player {}'s drop: our copy removed", m.senderId, m.ownerId);
+                }
             }
             g_stats.applied++;
         }
@@ -2990,7 +3067,6 @@ namespace F4MP::Coop
                 auto& net = NetworkClient::GetInstance();
                 if (!net.IsConnected() || !g_settings.items || g_hostMismatch) return RE::BSEventNotifyControl::kContinue;
 
-                if (g_placingDrop) return RE::BSEventNotifyControl::kContinue;
                 if (e.referenceFormID && e.newContainerFormID) CancelPendingDrop(e.referenceFormID);
                 if (e.newContainerFormID == kPlayerRefId && e.oldContainerFormID == 0)
                     REX::INFO("[Coop] picked up {:08X} x{} (ref {:#x})", e.baseObjectFormID, e.itemCount, e.referenceFormID);
@@ -3046,6 +3122,13 @@ namespace F4MP::Coop
                 CancelPendingDrop(fid);
                 if (auto it = g_myDrops.find(fid); it != g_myDrops.end() && it->second.get().get() != target)
                     g_myDrops.erase(it);
+                if (auto it = g_dropByLocalRef.find(fid); it != g_dropByLocalRef.end()) {
+                    auto copy = g_dropCopies.find(it->second);
+                    if (copy == g_dropCopies.end() || copy->second.handle.get().get() != target) {
+                        g_dropCopies.erase(it->second);
+                        g_dropByLocalRef.erase(it);
+                    }
+                }
                 // Picking up a dropped item: the container event that follows has no reference
                 // (the item merges into the inventory), so the activation is where we know which.
                 if (g_myDrops.count(fid) || g_dropByLocalRef.count(fid)) {
@@ -3517,6 +3600,8 @@ namespace F4MP::Coop
             case MessageType::CoopContainerSnapshotReq:
             case MessageType::CoopContainerSnapshot:
             case MessageType::CoopContainerChange:
+            case MessageType::CoopItemDropped:
+            case MessageType::CoopDropTaken:
             case MessageType::CoopWorldSnapshot:
             case MessageType::CoopRefsHidden:
             case MessageType::CoopBuildPlaced:
@@ -3672,7 +3757,7 @@ namespace F4MP::Coop
                 if (g_settings.items) ReceiveContainerChange(item);
                 break;
             case MessageType::CoopItemDropped:
-                if (auto* m = As<CoopItemDroppedMsg>(item); m && g_settings.items) OnItemDropped(*m);
+                if (auto* m = As<CoopItemDroppedMsg>(item); m && g_settings.items) OnItemDropped(*m, item.receivedAt);
                 break;
             case MessageType::CoopDropTaken:
                 if (auto* m = As<CoopDropTakenMsg>(item); m && g_settings.items) OnDropTaken(*m);
@@ -3876,6 +3961,7 @@ namespace F4MP::Coop
         SendOwnVitals();   // health on name tags works whatever the plugin lists
         if (IsLoadOrderMismatch()) {
             ClearPendingDrops();
+            g_incomingDrops.clear();
             // A reconnect may pause world sync, but never the running campaign rescue clock.
             if (Downed::IsDown() && !Wars::Mode()) Downed::Tick();
             return;
@@ -3920,8 +4006,13 @@ namespace F4MP::Coop
             DrainSnapshotOut();
         }
 
-        if (g_settings.items && !g_hostMismatch) CheckPendingDrops(session);
-        else ClearPendingDrops();
+        if (g_settings.items && !g_hostMismatch) {
+            CheckPendingDrops(session);
+            PlaceNearbyDrops(session);
+        } else {
+            ClearPendingDrops();
+            g_incomingDrops.clear();
+        }
         if (g_settings.items) PollLocks();
         if (g_settings.building) AskDoorStates();
         SendCombatEvents();

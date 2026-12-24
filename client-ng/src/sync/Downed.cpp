@@ -31,6 +31,7 @@ namespace F4MP::Downed
         constexpr auto kCampaignWait = std::chrono::seconds(90);   // then: respawn at host / the game's death
         constexpr auto kWarsWait = std::chrono::seconds(60);       // then: the Wars death (bag, respawn)
         constexpr auto kReviveHold = std::chrono::milliseconds(3000);
+        constexpr auto kReviveReplyWait = std::chrono::seconds(4);   // two down-state heartbeat intervals
         constexpr float kReviveRange = 220.0f;                     // units: beside them
 
         enum class Choice : int { None, Wait, Respawn, GiveUp };
@@ -45,8 +46,8 @@ namespace F4MP::Downed
         F4SEMenuFramework::Model::WindowInterface* g_window = nullptr;
         bool g_test = false;   // f4mp:down
 
-        // Others who are down (player id -> since / seconds they had left then), and our revive in progress.
-        struct Other { Clock::time_point seen; float left = 0.0f; };
+        // Each downed peer has an independent wait. Heartbeats refresh seen, never the reply deadline.
+        struct Other { Clock::time_point seen{}, replyUntil{}; };
         std::mutex g_othersLock;
         std::unordered_map<uint32_t, Other> g_others;
         uint32_t g_reviving = 0;
@@ -235,13 +236,27 @@ namespace F4MP::Downed
     void OnDowned(const Network::CoopDownedMsg& a_msg)
     {
         if (Wars::Mode() && !Wars::Teams::Friendly(a_msg.senderId)) return;   // only your crew comes for you
-        std::lock_guard l(g_othersLock);
+        const auto now = Clock::now();
+        {
+            std::lock_guard l(g_othersLock);
+            if (a_msg.downed) {
+                auto [it, fresh] = g_others.try_emplace(a_msg.senderId);
+                it->second.seen = now;
+                if (!fresh) return;
+            } else {
+                auto it = g_others.find(a_msg.senderId);
+                if (it == g_others.end()) return;
+                const bool waiting = now < it->second.replyUntil;
+                g_others.erase(it);
+                if (g_reviving == a_msg.senderId) g_reviving = 0;
+                if (!waiting) return;
+            }
+        }
         if (a_msg.downed) {
-            const bool fresh = !g_others.contains(a_msg.senderId);
-            g_others[a_msg.senderId] = { Clock::now(), a_msg.secondsLeft };
-            if (fresh) Hud(std::format("{} IS DOWN! Crouch beside them for 3 seconds to revive them.", Name(a_msg.senderId)));
-        } else if (g_others.erase(a_msg.senderId)) {
-            if (g_reviving == a_msg.senderId) g_reviving = 0;
+            Hud(std::format("{} IS DOWN! Crouch beside them for 3 seconds to revive them.", Name(a_msg.senderId)));
+        } else {
+            // This state also covers respawn, giving up and another player's revive.
+            Hud(std::format("{} is no longer down.", Name(a_msg.senderId)));
         }
     }
 
@@ -315,6 +330,7 @@ namespace F4MP::Downed
         const auto me = pl->GetPosition();
         uint32_t nearId = 0;
         for (auto& [id, o] : others) {
+            if (now < o.replyUntil) continue;
             auto r = remotes.find(id);
             if (r == remotes.end()) continue;
             const float dx = r->second.x - me.x, dy = r->second.y - me.y, dz = r->second.z - me.z;
@@ -336,15 +352,18 @@ namespace F4MP::Downed
             return;
         }
         if (now - g_reviveStart < kReviveHold) return;
+        g_reviving = 0;
+        if (!net.IsConnected()) return;
+        {
+            std::lock_guard l(g_othersLock);
+            auto it = g_others.find(nearId);
+            if (it == g_others.end()) return;
+            it->second.replyUntil = now + kReviveReplyWait;
+        }
         Network::CoopReviveMsg m{};
         m.targetId = nearId;
         net.SendPacket(Network::MessageType::CoopRevive, &m, sizeof(m));
-        {
-            std::lock_guard l(g_othersLock);
-            g_others.erase(nearId);
-        }
-        g_reviving = 0;
-        Hud(std::format("You revived {}.", Name(nearId)));
+        Hud(std::format("Revive request sent to {}.", Name(nearId)));
     }
 
     static void ForgetPeers()

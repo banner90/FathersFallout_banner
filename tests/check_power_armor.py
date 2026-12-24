@@ -41,6 +41,7 @@ namespace RE {
         T* value{};
         T* get() const { return value; }
         T* operator->() const { return value; }
+        void reset() { value = nullptr; }
     };
     struct TESForm {
         uint32_t id;
@@ -71,6 +72,7 @@ namespace RE {
         TESObjectREFR* ref{};
         NiPointer<TESObjectREFR> get() const { return {ref}; }
     };
+    using ObjectRefHandle = Handle;
     struct Middle { Handle currentFurniture; uint32_t occupiedFurnitureMarkerID = 0; };
     struct Proc {
         Middle* middleHigh = nullptr;
@@ -103,7 +105,7 @@ namespace RE {
 }
 namespace Authority { uint32_t MyId() { return 51; } }
 namespace Coop {
-    struct Settings { bool combatAnims = false, equipment = true; };
+    struct Settings { bool combatAnims = false, equipment = true, items = true; };
     Settings& GetSettings() { static Settings settings; return settings; }
 }
 namespace Activity {
@@ -130,15 +132,24 @@ int main() {
 
     RE::TESFurniture frameBase(0x2079E, true), seatBase(15, false);
     RE::TESObjectREFR frame(0xFF000009, &frameBase), chair(20, &seatBase), missing(21, nullptr);
+    RE::TESObjectREFR other(0x370E3, &frameBase), reused(frame.id, &frameBase);
     assert(IsPowerArmorFrame(&frame) && !IsPowerArmorFrame(&missing) && !IsPowerArmorFrame(nullptr));
     NoteFrameActivation(&chair);
     assert(REX::logs == 0);
     NoteFrameActivation(&frame);
     assert(REX::logs == 1);
+    assert(!LocalPlayerUsingFrame(&frame));  // activation can be a manual transfer
     RE::Middle middle{{&frame}};
-    RE::Proc proc{&middle, {&frame}};
+    RE::Proc proc{&middle, {}};
     player.currentProcess = &proc;
     player.interactingState = 3;
+    // Messages are processed before the first activity tick.
+    assert(LocalPlayerUsingFrame(&frame) && !LocalPlayerUsingFrame(&other));
+    assert(!LocalPlayerUsingFrame(&chair) && !LocalPlayerUsingFrame(&reused));
+    proc.occupied = {&frame};
+    middle.currentFurniture = {};
+    assert(LocalPlayerUsingFrame(&frame));
+    middle.currentFurniture = {&frame};
     Tick();
     assert(g_localFrame.current == frame.id && g_localFrame.occupied == frame.id);
     assert(UsingLocalFrame());
@@ -170,7 +181,11 @@ int main() {
     assert(sent.size() == 1 && sent[0].inArmor && sent[0].count == 2);
     assert(!UsingLocalFrame());
     assert(sent[0].pieces[0] == 30 && sent[0].pieces[1] == 40);
+    proc.occupied = {};
+    middle.currentFurniture = {};
     Tick();
+    assert(LocalPlayerUsingFrame(&frame) && !LocalPlayerUsingFrame(&reused));
+    assert(!LocalPlayerUsingFrame(&other));
     assert(sent.size() == 1);
     Clock::t += std::chrono::seconds(5);
     Tick();
@@ -200,6 +215,8 @@ int main() {
     Reset();
     assert(g_reportedArmor.empty() && g_localFrame.current == 0);
     assert(!UsingLocalFrame());
+    assert(!LocalPlayerUsingFrame(&frame));
+    proc.occupied = {&frame};
     Tick();
     assert(sent.size() == 3 && sent.back().inArmor);
     OnPowerArmor(m);
@@ -210,11 +227,30 @@ int main() {
     Tick();
     assert(sent.size() == 4 && sent.back().inArmor);
     player.in = false;
+    assert(LocalPlayerUsingFrame(&frame));  // still exiting
     proc.occupied = {};
     middle.currentFurniture = {};
+    assert(!LocalPlayerUsingFrame(&frame)); // immediately free, before Tick
     Tick();
     assert(sent.size() == 5 && !sent.back().inArmor && !sent.back().count);
     assert(g_localFrame == FrameStatus{});
+
+    // Inventory protection works independently of remote outfit reporting.
+    Coop::GetSettings().equipment = false;
+    player.in = true;
+    middle.currentFurniture = {&other};
+    Tick();
+    middle.currentFurniture = {};
+    assert(LocalPlayerUsingFrame(&other) && !LocalPlayerUsingFrame(&frame));
+    OnGameLoaded();
+    assert(!LocalPlayerUsingFrame(&other));
+    proc.occupied = {&frame};
+    middle.currentFurniture = {&other};
+    Tick();
+    proc.occupied = {};
+    middle.currentFurniture = {};
+    assert(!LocalPlayerUsingFrame(&other) && !LocalPlayerUsingFrame(&frame));
+    assert(sent.size() == 5);
 }
 """
 run_check(cpp, "armor-state-")

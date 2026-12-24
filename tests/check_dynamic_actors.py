@@ -17,6 +17,9 @@ lookup = network[network.index('bool NetworkClient::TryGetRemoteNpc('):
                  network.index('std::unordered_map<uint64_t, NpcStateMsg> NetworkClient::GetRemoteNpcs()')]
 
 
+src = src.replace("using Clock = std::chrono::steady_clock;", "using Clock = TestClock;")
+
+
 def section(start, stop):
     i = src.index(start)
     return src[i:src.index(stop, i)]
@@ -37,6 +40,11 @@ cpp = r"""
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+struct TestClock {
+    using time_point = std::chrono::steady_clock::time_point;
+    static inline time_point t{std::chrono::seconds(100)};
+    static time_point now(){return t;}
+};
 namespace RE {
 struct NiPoint3 { float x=0,y=0,z=0; };
 enum class ENUM_FORM_ID { kNPC_, kLVLN };
@@ -111,11 +119,11 @@ template<class... T> void WARN(T...) {}
 namespace Range {float Loaded() {return 1000.f;}}
 namespace Explosions {bool loading=false; bool Transitioning(){return loading;}}
 namespace Authority {
-bool ours=true;
+bool ours=true,known=true;
 uint32_t LocalSpace(){return 60;}
 uint32_t SpaceOf(RE::Actor* a){return a->space;}
 bool IOwnArea(RE::Actor*) {return ours;}
-bool HostAreaKnown() {return true;}
+bool HostAreaKnown() {return known;}
 }
 namespace Network {
 """ + state + r"""
@@ -187,11 +195,33 @@ int main() {
     auto extraNpc=std::make_shared<RE::Actor>(local+5,&expected);
     custom->companion=true;
     nearby={custom.get(),extraNpc.get()};
+    auto sweep=[](){ TestClock::t+=std::chrono::seconds(3);ClientTick(); };
+    // A lower-numbered guest wins this spot while neither guest has the
+    // host position. Neither is able to announce a replacement.
+    Authority::known=false;
+    HostAnnounce(extraNpc.get());
+    assert(Network::sent.empty() && !IsOurAnnounced(extraNpc->id));
     Authority::ours=false;
     ClientTick();
-    assert(!custom->touched && extraNpc->disabled);
+    assert(!custom->touched && !extraNpc->touched && !SuppressedCount());
+    Authority::known=true;sweep();
+    assert(!custom->touched && extraNpc->disabled && SuppressedCount()==1);
+    Authority::known=false;Explosions::loading=true;sweep();
+    assert(extraNpc->disabled);
+    Explosions::loading=false;sweep();
+    assert(!extraNpc->disabled && !SuppressedCount() && !custom->touched);
+    Authority::known=true;sweep();
+    assert(extraNpc->disabled && SuppressedCount()==1);
+    // Do not touch another actor that reused a hidden FF number.
+    auto reusedNpc=std::make_shared<RE::Actor>(extraNpc->id,&expected);
+    reusedNpc->disabled=true;
+    nearby={custom.get(),reusedNpc.get()};
+    Authority::known=false;sweep();
+    assert(!reusedNpc->touched && !SuppressedCount());
+    Authority::known=true;reusedNpc->disabled=false;sweep();
+    assert(reusedNpc->disabled);
     Reset();
-    assert(!extraNpc->disabled);
+    assert(!reusedNpc->disabled);
     Authority::ours=true;
     nearby.clear();
     auto& net=Network::NetworkClient::GetInstance();
@@ -258,6 +288,27 @@ int main() {
         assert(OwnerOf(local,id,form) && id==owner && form==remote);
         return a;
     };
+    // Keep the hidden original while a live copy or its corpse is still
+    // mapped. Recheck after expiry even if the host rejoined in another area.
+    for(int scenario=0;scenario<3;++scenario) {
+        auto mirrored=place();
+        auto encounter=std::make_shared<RE::Actor>(local+8,&expected);
+        nearby={encounter.get(),mirrored.get()};
+        Authority::ours=false;sweep();
+        assert(encounter->disabled && SuppressedCount()==1 && !mirrored->disabled);
+        Authority::known=false;
+        announce();receive(true,669.8f);sweep();
+        assert(encounter->disabled && !mirrored->disabled && Resolve(owner,remote)==mirrored.get());
+        if(scenario!=0) Authority::known=true;
+        if(scenario==1) Authority::ours=true;
+        sweep();
+        assert(encounter->disabled);
+        TestClock::t+=16s;ClientTick();
+        assert(mirrored->deleted && !Resolve(owner,remote));
+        assert(encounter->disabled==(scenario==2) && SuppressedCount()==(scenario==2));
+        Authority::ours=Authority::known=true;
+        nearby.clear();Reset();assert(!encounter->disabled);
+    }
     for(int scenario=0; scenario<3; ++scenario) {
         auto old=place();
         if(scenario==1) old.reset(); // expired handle; other cases retain a valid old handle
@@ -492,6 +543,7 @@ int main() {
     restore();auto allocatedLater=same();FinishRestore();
     assert(!allocatedLater->touched && !IsMirrorCopy(savedId));
     puts("PASS companion co-save, offline restore, no retransmission, old saves, changed cells, reused IDs and invalid records");
+    puts("PASS missing host, suppression recovery, transfer, reconnect, active copies, expired and reused handles");
     puts("PASS dynamic copy identity, no dead spawns, retained corpses, expiry, no echo, activation, reset, load and placement filters");
 }
 """

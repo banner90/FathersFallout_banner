@@ -9,7 +9,9 @@
 #include <ShlObj.h>
 #include <cstdio>
 #include <cwchar>
+#include <algorithm>
 #include <atomic>
+#include <iterator>
 #include <filesystem>
 #include <memory>
 
@@ -22,7 +24,8 @@ namespace F4MP::CrashLog
         LPTOP_LEVEL_EXCEPTION_FILTER g_previous = nullptr;
         std::atomic<bool> g_inside{ false };
         DWORD g_mainThread = 0;
-        void* volatile g_lastReported = nullptr;   // where the last exception OnException wrote out happened
+        // Compare the record, since nullptr is a real fault address for a null call.
+        std::atomic<const EXCEPTION_RECORD*> g_lastReported{ nullptr };
         std::atomic<bool> g_closing{ false };      // the game was seen quitting (Main::quitGame / resetGame)
         std::atomic<ULONGLONG> g_menuSaveAt{ 0 };  // GetTickCount64 of the last save made with the pause menu open
 
@@ -49,27 +52,68 @@ namespace F4MP::CrashLog
         }
 
         // "Fallout4.exe+0x1A2B3C" for an address, or the raw address outside every module.
-        void Describe(uint64_t addr, char* out, size_t size)
+        bool Describe(uint64_t addr, char* out, size_t size)
         {
             HMODULE mod = nullptr;
             char path[MAX_PATH]{};
-            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            if (addr && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                     reinterpret_cast<LPCSTR>(addr), &mod) && mod && GetModuleFileNameA(mod, path, MAX_PATH)) {
                 const char* name = std::strrchr(path, '\\');
                 name = name ? name + 1 : path;
                 std::snprintf(out, size, "%s+0x%llX", name, static_cast<unsigned long long>(addr - reinterpret_cast<uint64_t>(mod)));
-            } else {
-                std::snprintf(out, size, "0x%llX", static_cast<unsigned long long>(addr));
+                return true;
             }
+            std::snprintf(out, size, "0x%llX", static_cast<unsigned long long>(addr));
+            return false;
+        }
+
+        // Stay on the faulting thread's current committed stack region. Never dereference a
+        // possibly corrupt RSP directly or read into a guard page, even at a region boundary.
+        SIZE_T ReadStackWords(DWORD64 rsp, DWORD64* words, SIZE_T capacity)
+        {
+            ULONG_PTR low = 0, high = 0;
+            GetCurrentThreadStackLimits(&low, &high);
+            if (rsp < low || rsp >= high || rsp % sizeof(DWORD64)) return 0;
+            auto* ptr = reinterpret_cast<const void*>(rsp);
+            MEMORY_BASIC_INFORMATION region{};
+            if (!VirtualQuery(ptr, &region, sizeof(region)) || region.State != MEM_COMMIT ||
+                (region.Protect & (PAGE_GUARD | PAGE_NOACCESS))) return 0;
+            const auto end = reinterpret_cast<ULONG_PTR>(region.BaseAddress) + region.RegionSize;
+            const auto bytes = (std::min)({ high - rsp, end - rsp, capacity * sizeof(DWORD64) });
+            SIZE_T copied = 0;
+            if (!bytes || !ReadProcessMemory(GetCurrentProcess(), ptr, words, bytes, &copied)) return 0;
+            return copied / sizeof(DWORD64);
+        }
+
+        // A null call may have pushed a return address. Stack words can also be stale pointers
+        // or data. Only name executable image addresses and never unwind from a guessed RIP.
+        void ReportNullCall(HANDLE f, DWORD64 rsp)
+        {
+            DWORD64 words[16]{};
+            const auto count = ReadStackWords(rsp, words, std::size(words));
+            int reported = 0;
+            for (SIZE_T i = 0; i < count && reported < 4; ++i) {
+                MEMORY_BASIC_INFORMATION page{};
+                if (!words[i] || !VirtualQuery(reinterpret_cast<const void*>(words[i]), &page, sizeof(page)) ||
+                    page.State != MEM_COMMIT || page.Type != MEM_IMAGE || (page.Protect & PAGE_GUARD) ||
+                    !(page.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) continue;
+                char line[512], where[300];
+                if (!Describe(words[i], where, sizeof(where))) continue;
+                std::snprintf(line, sizeof(line), "[CRASH]   RSP+0x%llX possible return (unverified) %s\r\n",
+                    static_cast<unsigned long long>(i * sizeof(DWORD64)), where);
+                Write(f, line);
+                ++reported;
+            }
+            if (!reported) Write(f, "[CRASH]   no return candidates in available stack sample\r\n");
         }
 
         // Writes the exception, its registers and the crashed thread's stack to the end of the log.
-        void Report(EXCEPTION_POINTERS* ep, const char* title)
+        bool Report(EXCEPTION_POINTERS* ep, const char* title)
         {
-            if (!ep || !ep->ExceptionRecord || !ep->ContextRecord || !g_path[0]) return;
+            if (!ep || !ep->ExceptionRecord || !ep->ContextRecord || !g_path[0]) return false;
             HANDLE f = CreateFileW(g_path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                 OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (f == INVALID_HANDLE_VALUE) return;
+            if (f == INVALID_HANDLE_VALUE) return false;
             char line[512], where[300];
             SYSTEMTIME t;
             GetLocalTime(&t);
@@ -95,6 +139,11 @@ namespace F4MP::CrashLog
                 c.Rax, c.Rbx, c.Rcx, c.Rdx, c.Rsi, c.Rdi, c.Rsp);
             Write(f, line);
 
+            if (!c.Rip && er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2 &&
+                er->ExceptionInformation[0] == 8 && !er->ExceptionInformation[1]) {
+                ReportNullCall(f, c.Rsp);
+            }
+
             // Unwind the crashed thread's own stack from its context.
             CONTEXT ctx = c;
             for (int i = 0; i < 32 && ctx.Rip; ++i) {
@@ -104,8 +153,7 @@ namespace F4MP::CrashLog
                 DWORD64 base = 0;
                 auto* fn = RtlLookupFunctionEntry(ctx.Rip, &base, nullptr);
                 if (!fn) {   // a leaf function: the return address is on top of the stack
-                    if (IsBadReadPtr(reinterpret_cast<void*>(ctx.Rsp), 8)) break;
-                    ctx.Rip = *reinterpret_cast<DWORD64*>(ctx.Rsp);
+                    if (!ReadStackWords(ctx.Rsp, &ctx.Rip, 1)) break;
                     ctx.Rsp += 8;
                     continue;
                 }
@@ -117,13 +165,14 @@ namespace F4MP::CrashLog
                                    : "[CRASH] ===== please send this log (launcher: SHARE LOG) =====\r\n");
             FlushFileBuffers(f);
             CloseHandle(f);
+            return true;
         }
 
         LONG WINAPI OnCrash(EXCEPTION_POINTERS* ep)
         {
             // Another handler that chained to us can call back in here: don't loop.
             if (g_inside.exchange(true)) return EXCEPTION_CONTINUE_SEARCH;
-            if (ep && ep->ExceptionRecord && ep->ExceptionRecord->ExceptionAddress == g_lastReported && g_path[0]) {
+            if (ep && ep->ExceptionRecord && ep->ExceptionRecord == g_lastReported.load() && g_path[0]) {
                 // Already written in full by OnException a moment ago: just say it was fatal.
                 HANDLE f = CreateFileW(g_path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                     OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -161,10 +210,11 @@ namespace F4MP::CrashLog
             default:
                 return EXCEPTION_CONTINUE_SEARCH;
             }
-            if (g_firstChance.fetch_add(1) < 3) {
+            g_lastReported = nullptr;
+            if (g_firstChance.fetch_add(1) < 3 &&
                 Report(ep, GameClosing() ? "ERROR WHILE QUITTING (harmless: the game was already closing)"
-                                         : "EXCEPTION (the game may still handle it)");
-                g_lastReported = ep->ExceptionRecord->ExceptionAddress;
+                                         : "EXCEPTION (the game may still handle it)")) {
+                g_lastReported = ep->ExceptionRecord;
             }
             return EXCEPTION_CONTINUE_SEARCH;
         }
